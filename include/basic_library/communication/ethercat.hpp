@@ -218,8 +218,9 @@ private:
     bool shaper_state_valid_{false};
 
 
-// target write deadband (counts): avoid dithering due to rounding/noise
-std::atomic<int> target_deadband_counts_{2};
+// target write deadband (counts): default to 0 for planner setpoint fidelity.
+// Non-zero deadband can be enabled explicitly via runtime config/env.
+std::atomic<int> target_deadband_counts_{0};
 std::array<int32_t, AXES> last_sent_target_enc_{};
 std::array<uint8_t, AXES> last_sent_target_valid_{};
 

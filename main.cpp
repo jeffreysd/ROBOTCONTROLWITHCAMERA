@@ -5408,17 +5408,22 @@ int main(int argc, char** argv)
             return false;
         }
 
-        if (tr.report.total_time_s > 60.0)
+        const double hard_max_plan_s = std::clamp(
+            getenv_double_main("ROBOT_MAIN_MOVEL_HARD_MAX_PLAN_S", 120.0), 5.0, 600.0);
+        if (tr.report.total_time_s > hard_max_plan_s)
         {
             if (fail_reason_out)
             {
                 std::ostringstream oss;
-                oss << "plan_total_too_long=" << tr.report.total_time_s << "s";
+                oss << "plan_total_too_long=" << tr.report.total_time_s
+                    << "s hard_max_s=" << hard_max_plan_s;
                 *fail_reason_out = oss.str();
             }
             return false;
         }
-        if (move_dist_m > 1e-3)
+        const bool enforce_local_throughput_gate =
+            getenv_bool_main("ROBOT_MAIN_MOVEL_LOCAL_THROUGHPUT_GATE_ENABLE", false);
+        if (enforce_local_throughput_gate && move_dist_m > 1e-3)
         {
             int speed_pct_state = 20;
             {
