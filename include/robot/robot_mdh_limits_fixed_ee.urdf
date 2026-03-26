@@ -1,0 +1,134 @@
+<?xml version="1.0"?>
+<robot name="robot_mdh_chain_fixed">
+  <link name="base_link"/>
+
+  <!-- Modified DH table (alpha(i-1), a(i-1), d(i)):
+       alpha: [0, +pi/2, 0, +pi/2, -pi/2, +pi/2]
+       a    : [0, 0.31208, 1.15051, 0.23272, 0, 0]
+       d    : [0.701, 0, 0, 2.06451, 0, 0.17750]
+
+       Implemented exactly as:
+       A_i = Rx(alpha(i-1)) * Tx(a(i-1)) * Rz(q_i) * Tz(d_i)
+
+       URDF mapping for each i:
+       1) fixed pre joint:  Rx(alpha(i-1)) * Tx(a(i-1))
+       2) revolute joint i: Rz(q_i) * Tz(d_i)
+  -->
+
+  <!-- i=1 -->
+  <link name="link1_pre"/>
+  <joint name="joint1_pre" type="fixed">
+    <parent link="base_link"/>
+    <child link="link1_pre"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="link1"/>
+  <joint name="joint1" type="revolute">
+    <parent link="link1_pre"/>
+    <child link="link1"/>
+    <origin xyz="0 0 0.701" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.05432619099" upper="3.05432619099" effort="200" velocity="0.175"/>
+  </joint>
+
+  <!-- i=2 -->
+  <link name="link2_pre"/>
+  <joint name="joint2_pre" type="fixed">
+    <parent link="link1"/>
+    <child link="link2_pre"/>
+    <origin xyz="0.31208 0 0" rpy="1.57079632679 0 0"/>
+  </joint>
+
+  <link name="link2"/>
+  <joint name="joint2" type="revolute">
+    <parent link="link2_pre"/>
+    <child link="link2"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159265359" upper="3.14159265359" effort="200" velocity="0.164"/>
+  </joint>
+
+  <!-- i=3 -->
+  <link name="link3_pre"/>
+  <joint name="joint3_pre" type="fixed">
+    <parent link="link2"/>
+    <child link="link3_pre"/>
+    <origin xyz="1.15051 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="link3"/>
+  <joint name="joint3" type="revolute">
+    <parent link="link3_pre"/>
+    <child link="link3"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159265359" upper="3.14159265359" effort="200" velocity="0.209"/>
+  </joint>
+
+  <!-- i=4 -->
+  <link name="link4_pre"/>
+  <joint name="joint4_pre" type="fixed">
+    <parent link="link3"/>
+    <child link="link4_pre"/>
+    <origin xyz="0.23272 0 0" rpy="1.57079632679 0 0"/>
+  </joint>
+
+  <link name="link4"/>
+  <joint name="joint4" type="revolute">
+    <parent link="link4_pre"/>
+    <child link="link4"/>
+    <origin xyz="0 0 2.06451" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-6.28318530718" upper="6.28318530718" effort="200" velocity="0.3576"/>
+  </joint>
+
+  <!-- i=5 -->
+  <link name="link5_pre"/>
+  <joint name="joint5_pre" type="fixed">
+    <parent link="link4"/>
+    <child link="link5_pre"/>
+    <origin xyz="0 0 0" rpy="-1.57079632679 0 0"/>
+  </joint>
+
+  <link name="link5"/>
+  <joint name="joint5" type="revolute">
+    <parent link="link5_pre"/>
+    <child link="link5"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159265359" upper="3.14159265359" effort="200" velocity="0.3837"/>
+  </joint>
+
+  <!-- i=6 -->
+  <link name="link6_pre"/>
+  <joint name="joint6_pre" type="fixed">
+    <parent link="link5"/>
+    <child link="link6_pre"/>
+    <origin xyz="0 0 0" rpy="1.57079632679 0 0"/>
+  </joint>
+
+  <link name="link6"/>
+  <joint name="joint6" type="revolute">
+    <parent link="link6_pre"/>
+    <child link="link6"/>
+    <origin xyz="0 0 0.1775" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-6.28318530718" upper="6.28318530718" effort="200" velocity="0.4535"/>
+  </joint>
+
+  <!-- Tool frames: provide both tool0 and ee_link for compatibility -->
+  <link name="tool0"/>
+  <joint name="tool0_fixed" type="fixed">
+    <parent link="link6"/>
+    <child link="tool0"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="ee_link"/>
+  <joint name="ee_fixed" type="fixed">
+    <parent link="tool0"/>
+    <child link="ee_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+</robot>

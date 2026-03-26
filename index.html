@@ -1,0 +1,1360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>科瑞森输送机耦合器自动对接系统</title>
+  <style>
+    :root{
+      --bg:#f6f7f9;
+      --card:#ffffff;
+      --border:#e5e7eb;
+      --text:#111827;
+      --muted:#6b7280;
+      --btn:#111827;
+      --btnText:#ffffff;
+      --danger:#b91c1c;
+      --ok:#059669;
+      --bad:#dc2626;
+      --shadow: 0 6px 18px rgba(17,24,39,0.06);
+      --radius: 14px;
+    }
+    *{ box-sizing: border-box; }
+    html, body { height: 100%; }
+    body{
+      margin:0;
+      background:var(--bg);
+      color:var(--text);
+      font-family: system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,"Noto Sans","Apple Color Emoji","Segoe UI Emoji";
+      overflow-x:hidden;
+    }
+    header{
+      background:var(--card);
+      border-bottom:1px solid var(--border);
+      box-shadow: 0 2px 10px rgba(0,0,0,0.03);
+    }
+    .wrap{ width:100%; max-width:none; margin:0 auto; padding:8px 10px; }
+    .titleRow{ display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+    h1{ margin:0; font-size:20px; letter-spacing:0.2px; }
+    .subtitle{ color:var(--muted); font-size:12px; margin-top:4px; }
+
+    .grid{
+      width:100%;
+      max-width:none;
+      margin:0 auto;
+      padding:8px 10px 10px;
+      display:grid;
+      grid-template-columns:minmax(920px, 1.28fr) minmax(460px, 0.92fr);
+      gap:10px;
+      min-height: calc(100vh - 76px);
+      align-items: stretch;
+    }
+    @media (max-width:1500px){
+      .grid{ grid-template-columns:1fr; min-height: unset; }
+    }
+    @media (max-width:1100px){
+      .grid{ grid-template-columns:1fr; min-height: unset; }
+    }
+
+    .card{
+      background:var(--card);
+      border:1px solid var(--border);
+      border-radius:var(--radius);
+      box-shadow:var(--shadow);
+      padding:10px;
+    }
+    .card h2{ margin:0 0 8px; font-size:15px; }
+    .card h3{ margin:8px 0 6px; font-size:13px; color:var(--text); }
+
+    .card.fullHeight{
+      height: 100%;
+      display:flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .row{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:6px 0; }
+    .field{ display:flex; flex-direction:column; gap:6px; flex:1 1 auto; min-width:140px; }
+    label{ color:var(--muted); font-size:13px; }
+    select, input[type=text]{
+      width:100%;
+      padding:8px 10px;
+      border-radius:10px;
+      border:1px solid var(--border);
+      background:#fff;
+      outline:none;
+      font-size:14px;
+    }
+    input[type=text]:focus, select:focus{
+      border-color:#c7cad1;
+      box-shadow:0 0 0 4px rgba(17,24,39,0.06);
+    }
+
+    .radioGroup{
+      display:flex; gap:14px; flex-wrap:wrap; align-items:center;
+      padding:10px; border:1px dashed var(--border); border-radius:12px; background:#fbfbfc;
+    }
+    .radioItem{ display:flex; align-items:center; gap:8px; color:var(--text); font-size:14px; }
+
+    .btnRow{ display:flex; gap:10px; flex-wrap:wrap; margin-top:6px; }
+    button{
+      padding:9px 12px; border-radius:12px; border:1px solid var(--border);
+      background:#fff; cursor:pointer; font-size:14px;
+    }
+    button.primary{ background:var(--btn); color:var(--btnText); border-color:var(--btn); }
+    button.danger{ background:#fff; color:var(--danger); border-color:rgba(185,28,28,0.35); }
+    button.ghost{ background:#fff; color:var(--text); }
+    button:active{ transform:translateY(1px); }
+    button:disabled{ opacity:.45; cursor:not-allowed; filter:grayscale(0.3); }
+    input[type=range]{ width:100%; }
+    .speedMeta{
+      margin-top:8px;
+      font-size:13px;
+      color:var(--muted);
+      display:flex;
+      gap:14px;
+      flex-wrap:wrap;
+    }
+    .speedMeta .val{ color:var(--text); font-weight:600; }
+
+    .six{ display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; }
+    .six .field{ min-width:0; }
+    @media (max-width:1200px){ .six{ grid-template-columns:repeat(3,1fr); } }
+    @media (max-width:640px){ .six{ grid-template-columns:repeat(2,1fr); } }
+    .jogGrid{ display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; }
+    .jogItem{
+      border:1px solid var(--border);
+      border-radius:12px;
+      background:#fbfbfc;
+      padding:8px;
+    }
+    .jogItemTitle{ font-size:12px; color:var(--muted); margin-bottom:6px; text-align:center; }
+    .jogBtns{ display:flex; gap:8px; }
+    .jogBtns button{ flex:1 1 0; padding:6px 4px; }
+    @media (max-width:1400px){ .jogGrid{ grid-template-columns:repeat(3,1fr); } }
+    @media (max-width:640px){ .jogGrid{ grid-template-columns:repeat(2,1fr); } }
+
+    .statusChips{ display:flex; gap:10px; flex-wrap:wrap; margin:6px 0 2px; }
+    .chip{
+      display:flex; align-items:center; gap:8px;
+      padding:7px 10px; border:1px solid var(--border); border-radius:999px; background:#fff;
+      font-size:13px; color:var(--text);
+    }
+    .dot{ width:10px; height:10px; border-radius:50%; background:#9ca3af; box-shadow: inset 0 0 0 1px rgba(0,0,0,0.08); }
+    .dot.ok{ background:var(--ok); } .dot.bad{ background:var(--bad); }
+
+    .kv{ display:grid; grid-template-columns:96px 1fr; gap:6px 10px; align-items:start; margin-top:0; }
+    .kv .k{ color:var(--muted); font-size:13px; } .kv .v{ font-size:13px; }
+
+    .stack > *{ margin-bottom:10px; } .stack > *:last-child{ margin-bottom:0; }
+
+    /* 固定高度数据框：内部滚动，不撑页面 */
+    .dataBox{
+      border:1px solid var(--border);
+      border-radius:12px;
+      background:#fafafa;
+      padding:10px;
+      height:126px;
+      overflow:auto;
+      font-family: ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+      font-size:12px;
+      white-space:pre;
+    }
+
+    /* 日志：固定高度 + 内部滚动 + 截断 */
+    #logBox{
+      border:1px solid var(--border);
+      border-radius:12px;
+      background:#fafafa;
+      padding:10px;
+      height:126px;
+      overflow:auto;
+      font-family: ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+      font-size:12px;
+      white-space:pre;
+    }
+
+    details{
+      border:1px solid var(--border);
+      border-radius:12px;
+      background:#fff;
+      padding:8px 10px;
+    }
+    summary{ cursor:pointer; color:var(--muted); font-size:13px; user-select:none; }
+    #rawBox{
+      margin-top:8px;
+      border:1px solid var(--border);
+      border-radius:12px;
+      background:#fafafa;
+      padding:10px;
+      max-height:120px;
+      overflow:auto;
+      font-family: ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+      font-size:12px;
+      white-space:pre;
+    }
+
+    .leftRealtimeRow{
+      display:grid;
+      grid-template-columns:1.2fr 1fr 1fr;
+      gap:10px;
+      margin-top:8px;
+      min-width:0;
+    }
+    .miniPanel{ min-width:0; }
+    .miniPanel h3{ margin-top:0; }
+    @media (max-width:1700px){
+      .leftRealtimeRow{ grid-template-columns:1fr 1fr 1fr; }
+    }
+    @media (max-width:1320px){
+      .leftRealtimeRow{ grid-template-columns:1fr; }
+    }
+
+    /* 右侧布局：运行信息 + 识别坐标 + 视频 */
+    .rightLayout{
+      display:flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      gap:10px;
+    }
+    .rightInfo{
+      border:1px solid var(--border);
+      border-radius:12px;
+      background:#fbfbfc;
+      padding:8px 10px;
+    }
+    .statusInline{
+      display:flex;
+      align-items:center;
+      gap:18px;
+      flex-wrap:wrap;
+      font-size:13px;
+    }
+    .statusInline .pair{
+      display:flex;
+      align-items:center;
+      gap:6px;
+    }
+    .statusInline .k{ color:var(--muted); }
+    .rightMain{
+      flex: 1;
+      min-height: 0;
+      display:flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* 识别坐标结果：固定高度 */
+    .camPoseBox{
+      border:1px solid var(--border);
+      border-radius:12px;
+      background:#fafafa;
+      padding:10px;
+      height: 84px;
+      overflow:auto;
+      font-family: ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+      font-size:12px;
+      white-space:pre;
+    }
+
+    /* 视频框：关键：flex:1 撑满右下空白，不用固定 16:9 */
+    .videoBox{
+      flex: 1;
+      min-height: 240px;
+      width: 100%;
+      background:#0b1220;
+      border-radius:12px;
+      border:1px solid rgba(255,255,255,0.08);
+      overflow:hidden;
+      position:relative;
+    }
+    .videoBox img{ width:100%; height:100%; object-fit:cover; display:block; }
+    .videoOverlay{
+      position:absolute; left:10px; top:10px;
+      background:rgba(0,0,0,0.45);
+      color:#fff; font-size:12px;
+      padding:6px 8px; border-radius:10px;
+      border:1px solid rgba(255,255,255,0.12);
+    }
+
+  </style>
+</head>
+
+<body>
+<header>
+  <div class="wrap">
+    <div class="titleRow">
+      <div>
+        <h1>科瑞森输送机耦合器自动对接系统</h1>
+      </div>
+      <div class="statusChips">
+        <div class="chip"><span class="dot" id="dotEthercat"></span>EtherCAT</div>
+        <div class="chip"><span class="dot" id="dotCamera"></span>相机</div>
+        <div class="chip"><span class="dot" id="dotPLC"></span>PLC</div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="grid">
+  <!-- 左栏：操作与输入 -->
+  <div class="card">
+    <h2>操作面板</h2>
+
+    <div class="row">
+      <div class="field" style="min-width:240px; flex:1 1 260px;">
+        <label>操作模式</label>
+        <select id="opModeSel" onchange="apiSetOpMode()">
+          <option value="robot_debug">机器人调试</option>
+          <option value="auto_mode">自动模式</option>
+          <option value="pick_guard">取保护盖</option>
+          <option value="place_guard">存保护盖</option>
+          <option value="pick_coupler">取耦合器</option>
+          <option value="place_coupler">存耦合器</option>
+          <option value="install_guard">装保护盖</option>
+          <option value="remove_guard">拆保护盖</option>
+          <option value="install_coupler">装耦合器</option>
+          <option value="remove_coupler">拆耦合器</option>
+          <option value="movel_case300">MoveL联机测试</option>
+          <option value="camera_calib_case400">相机手眼标定</option>
+        </select>
+      </div>
+
+      <div class="field" style="min-width:250px; flex:1 1 260px;">
+        <label>指令格式</label>
+        <div class="radioGroup">
+          <label class="radioItem"><input type="radio" name="cmdFmt" value="joint" checked onchange="onCmdFmtChange()"> 关节角（rad）</label>
+          <label class="radioItem"><input type="radio" name="cmdFmt" value="base" onchange="onCmdFmtChange()"> BASE增量（XYZ:m，R*:rad）</label>
+          <label class="radioItem"><input type="radio" name="cmdFmt" value="tool" onchange="onCmdFmtChange()"> TOOL坐标（pos:m，rot:rad）</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="field" style="min-width:280px; flex:1 1 320px;">
+        <label>速度百分比（相对允许最大速度）</label>
+        <div class="radioGroup" style="display:block;">
+          <input id="speedPct" type="range" min="10" max="100" step="5" value="20" oninput="onSpeedPctInput()" onchange="apiSetSpeedPct()"/>
+          <div class="speedMeta">
+            <span>设定值: <span id="speedPctText" class="val">20%</span></span>
+            <span>控制器实际值: <span id="speedPctActual" class="val">20%</span></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <h3>关节角输入（J1~J6，单位: rad）</h3>
+    <div class="six" id="jointGrid">
+      <div class="field"><label>J1 (rad)</label><input id="j1" type="text" value="0"/></div>
+      <div class="field"><label>J2 (rad)</label><input id="j2" type="text" value="0"/></div>
+      <div class="field"><label>J3 (rad)</label><input id="j3" type="text" value="0"/></div>
+      <div class="field"><label>J4 (rad)</label><input id="j4" type="text" value="0"/></div>
+      <div class="field"><label>J5 (rad)</label><input id="j5" type="text" value="0"/></div>
+      <div class="field"><label>J6 (rad)</label><input id="j6" type="text" value="0"/></div>
+    </div>
+
+    <div class="row">
+      <div class="field" style="max-width:220px;">
+        <label>关节点动速度（rad/s）</label>
+        <input id="jointJogStepRad" type="text" value="0.08"/>
+      </div>
+    </div>
+
+    <div class="jogGrid">
+      <div class="jogItem"><div class="jogItemTitle">J1 点动</div><div class="jogBtns"><button type="button" class="jogBtn" data-joint="0" data-dir="-1">J1-</button><button type="button" class="jogBtn" data-joint="0" data-dir="1">J1+</button></div></div>
+      <div class="jogItem"><div class="jogItemTitle">J2 点动</div><div class="jogBtns"><button type="button" class="jogBtn" data-joint="1" data-dir="-1">J2-</button><button type="button" class="jogBtn" data-joint="1" data-dir="1">J2+</button></div></div>
+      <div class="jogItem"><div class="jogItemTitle">J3 点动</div><div class="jogBtns"><button type="button" class="jogBtn" data-joint="2" data-dir="-1">J3-</button><button type="button" class="jogBtn" data-joint="2" data-dir="1">J3+</button></div></div>
+      <div class="jogItem"><div class="jogItemTitle">J4 点动</div><div class="jogBtns"><button type="button" class="jogBtn" data-joint="3" data-dir="-1">J4-</button><button type="button" class="jogBtn" data-joint="3" data-dir="1">J4+</button></div></div>
+      <div class="jogItem"><div class="jogItemTitle">J5 点动</div><div class="jogBtns"><button type="button" class="jogBtn" data-joint="4" data-dir="-1">J5-</button><button type="button" class="jogBtn" data-joint="4" data-dir="1">J5+</button></div></div>
+      <div class="jogItem"><div class="jogItemTitle">J6 点动</div><div class="jogBtns"><button type="button" class="jogBtn" data-joint="5" data-dir="-1">J6-</button><button type="button" class="jogBtn" data-joint="5" data-dir="1">J6+</button></div></div>
+    </div>
+
+    <h3>坐标输入（BASE增量：X/Y/Z单位m，RX/RY/RZ单位rad）</h3>
+    <div class="six" id="poseGrid">
+      <div class="field"><label>X (m)</label><input id="x" type="text" value="0"/></div>
+      <div class="field"><label>Y (m)</label><input id="y" type="text" value="0"/></div>
+      <div class="field"><label>Z (m)</label><input id="z" type="text" value="0"/></div>
+      <div class="field"><label>RX (rad)</label><input id="rx" type="text" value="0"/></div>
+      <div class="field"><label>RY (rad)</label><input id="ry" type="text" value="0"/></div>
+      <div class="field"><label>RZ (rad)</label><input id="rz" type="text" value="0"/></div>
+    </div>
+    <div class="row">
+      <button type="button" id="btnBaseStepRun" onclick="apiRunBaseIncrement()">BASE增量执行（case102）</button>
+      <span class="hint">BASE增量执行为一次位移（m/rad）。</span>
+    </div>
+
+    <div class="btnRow">
+      <button type="button" id="btnRun" class="primary" onclick="apiRun()">运行</button>
+      <button type="button" id="btnVisualCalib" class="primary" onclick="apiVisualCalib()">视觉标定</button>
+      <button type="button" class="danger" onclick="apiStop()">停止</button>
+      <button type="button" class="danger" onclick="apiEStop()">急停</button>
+      <button type="button" id="btnEStopReset" class="ghost" onclick="apiEStopReset()">解除急停</button>
+      <button type="button" class="ghost" onclick="apiClearFault()">清故障</button>
+    </div>
+
+    <div class="leftRealtimeRow">
+      <div class="miniPanel">
+        <h3>日志（自动截断）</h3>
+        <div id="logBox"></div>
+      </div>
+      <div class="miniPanel">
+        <h3>机器人关节角（rad）</h3>
+        <div id="qBox" class="dataBox">J1-3(rad): ...
+J4-6(rad): ...</div>
+      </div>
+      <div class="miniPanel">
+        <h3>机器人坐标（TCP，pos:m / rot:rad）</h3>
+        <div id="tcpBox" class="dataBox">pos(m): ...
+rot(rad): ...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右栏：识别结果与视频 -->
+  <div class="card fullHeight">
+    <h2>识别与状态</h2>
+
+    <div class="rightLayout">
+      <div class="rightInfo">
+        <div class="statusInline">
+          <div class="pair"><span class="k">运行状态</span><span class="v" id="runningText">-</span></div>
+          <div class="pair"><span class="k">操作模式</span><span class="v" id="opModeText">-</span></div>
+          <div class="pair"><span class="k">急停状态</span><span class="v" id="estopText">-</span></div>
+        </div>
+      </div>
+
+      <details>
+        <summary>展开：原始 State JSON（调试）</summary>
+        <div id="rawBox">...</div>
+      </details>
+
+      <div class="rightMain">
+        <div>
+          <h3 style="margin-top:0;">识别坐标结果（目标相对TCP，pos:m / rot:rad）</h3>
+          <div id="camPoseBox" class="camPoseBox">pos(m): ...
+rot(rad): ...</div>
+        </div>
+
+        <div style="display:flex; flex-direction:column; flex:1; min-height:0;">
+          <h3 style="margin:0 0 8px;">相机视频流</h3>
+          <div class="videoBox">
+            <img id="camImg" src="/video_stub" alt="camera stream"/>
+            <div class="videoOverlay" id="videoOverlay">Video: /video_stub (waiting)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const API_BASE = (window.location.protocol === "file:") ? "http://127.0.0.1:8080" : "";
+  const API = {
+    src: `${API_BASE}/api/src`,
+    start: `${API_BASE}/api/start`,
+    stop: `${API_BASE}/api/stop`,
+    hmiStop: `${API_BASE}/api/hmi_stop`,
+    hmiBase: `${API_BASE}/api/hmi_base`,
+    hmiHandeye: `${API_BASE}/api/hmi_handeye`,
+    uiMode: `${API_BASE}/api/uimode`,
+    movej: `${API_BASE}/api/movej`,
+    movel: `${API_BASE}/api/movel`,
+    debugTarget: `${API_BASE}/api/debug_target`,
+    plc: `${API_BASE}/api/plc`,
+    rtlog: `${API_BASE}/api/rtlog`,
+    speedPct: `${API_BASE}/api/speed_pct`,
+    jogJointStart: `${API_BASE}/api/jog_joint_start`,
+    jogCartStart: `${API_BASE}/api/jog_cart_start`,
+    jogStop: `${API_BASE}/api/jog_stop`,
+    eStop: `${API_BASE}/api/e_stop`,
+    eStopReset: `${API_BASE}/api/e_stop_reset`,
+    clearFault: `${API_BASE}/api/clear_fault`,
+    state: `${API_BASE}/api/state`,
+    video: `${API_BASE}/video_stub`,
+  };
+
+  // Map HMI business-mode selections onto the existing PLC/main.cpp case table.
+  const PLC_CASE_MAP = {
+    pick_guard: 20001,
+    place_guard: 20003,
+    install_guard: 20009,
+    remove_guard: 20011,
+    pick_coupler: 30001,
+    place_coupler: 30007,
+    install_coupler: 30009,
+    remove_coupler: 30001,
+    movel_case300: 300,
+    camera_calib_case400: 400
+  };
+
+  // 日志：只保留最近 N 行
+  const LOG_MAX_LINES = 200;
+  const logLines = [];
+  let jointInputsPrimed = false;
+  let latestState = null;
+  let lastRunTriggerTs = 0;
+  let motionCommandBusy = false;
+  let motionInterlockUntilTs = 0;
+  let jogSession = null;
+  let jogSessionStartTs = 0;
+  let jogSessionEpoch = 0;
+  let jogSessionSidSeed = 0;
+  let jogHeartbeatTimer = null;
+  let jogHeartbeatBusy = false;
+  let jogHeartbeatNotReadyConsec = 0;
+  let jogAutostopBusy = false;
+  let jogMotionNotReadySinceTs = 0;
+  let jogHoldPressed = false;
+  let jogApiSupported = null;
+  let jogLegacyHintLogged = false;
+  let jogHeartbeatIntervalMs = 80;
+  const JOG_AUTO_STOP_INACTIVE_MS = 2200;
+  const JOG_AUTO_STOP_NOT_READY_MS = 900;
+  const JOG_HEARTBEAT_NOT_READY_MAX = 5;
+  const JOG_DEFAULT_INTERVAL_MS = 80;
+  const JOG_FALLBACK_INTERVAL_MS = 220;
+  const JOG_FALLBACK_DT_S = 0.22;
+
+  function setMotionButtonsDisabled(disabledRun, disabledJog){
+    const btnRun = document.getElementById("btnRun");
+    if (btnRun) btnRun.disabled = !!disabledRun;
+    const btnVisualCalib = document.getElementById("btnVisualCalib");
+    if (btnVisualCalib) btnVisualCalib.disabled = !!disabledRun;
+    const btnBaseStepRun = document.getElementById("btnBaseStepRun");
+    if (btnBaseStepRun) btnBaseStepRun.disabled = !!disabledJog;
+    const jogBtns = document.querySelectorAll(".jogBtn");
+    jogBtns.forEach((btn)=>{ btn.disabled = !!disabledJog; });
+  }
+
+  function stateEstopLatched(s){
+    if (!s) return false;
+    if (typeof s.e_stop_latched === "boolean") return s.e_stop_latched;
+    const errno = Number(s.last_errno);
+    return Number.isFinite(errno) && errno === -9001;
+  }
+
+  function stateMotionReady(s){
+    if (!s) return false;
+    if (typeof s.motion_ready === "boolean") return s.motion_ready;
+    if (typeof s.ethercat_connected === "boolean"){
+      return !!s.ethercat_connected && !stateEstopLatched(s);
+    }
+    return true;
+  }
+
+  function stateHmiJogArmed(s){
+    if (!s) return false;
+    return stateMotionReady(s) && !!s.hmi_motion_enabled;
+  }
+
+  function stateJogActive(s){
+    if (!s) return false;
+    if (typeof s.jog_active === "boolean") return s.jog_active;
+    return false;
+  }
+
+  function refreshMotionButtonsState(){
+    const now = Date.now();
+    const estopLatched = stateEstopLatched(latestState);
+    const motionReady = stateMotionReady(latestState);
+    const runningDiscrete = !!(latestState && latestState.running && !stateJogActive(latestState));
+    const jogInProgress = !!jogSession;
+    const baseLocked = estopLatched || !motionReady || motionCommandBusy || (!jogInProgress && runningDiscrete) || (now < motionInterlockUntilTs);
+    const runDisabled = baseLocked || jogInProgress;
+    const jogDisabled = baseLocked;
+    setMotionButtonsDisabled(runDisabled, jogDisabled);
+    const btnEStopReset = document.getElementById("btnEStopReset");
+    if (btnEStopReset) btnEStopReset.disabled = !estopLatched;
+  }
+
+  function guardRunTrigger(){
+    const now = Date.now();
+    if (now - lastRunTriggerTs < 800){
+      log("命令触发过快，已忽略重复点击");
+      return false;
+    }
+    lastRunTriggerTs = now;
+    return true;
+  }
+
+  async function withMotionCommandLock(tag, fn){
+    if (motionCommandBusy){
+      log(`${tag}忽略：上一条运动命令仍在处理`);
+      return;
+    }
+    motionCommandBusy = true;
+    refreshMotionButtonsState();
+    try{
+      await fn();
+    } finally {
+      motionCommandBusy = false;
+      refreshMotionButtonsState();
+    }
+  }
+
+  function log(line){
+    const t = new Date().toLocaleTimeString();
+    logLines.unshift(`[${t}] ${line}`);
+    if (logLines.length > LOG_MAX_LINES) logLines.length = LOG_MAX_LINES;
+    document.getElementById("logBox").textContent = logLines.join("\n");
+  }
+
+  function getCmdFmt(){
+    const els = document.querySelectorAll('input[name="cmdFmt"]');
+    for (const e of els) if (e.checked) return e.value;
+    return "joint";
+  }
+
+  function setEnabledByFmt(){
+    const fmt = getCmdFmt();
+    const jointOn = (fmt === "joint");
+    document.getElementById("jointGrid").style.opacity = jointOn ? "1.0" : "0.35";
+    document.getElementById("poseGrid").style.opacity  = jointOn ? "0.35" : "1.0";
+
+    const jointInputs = ["j1","j2","j3","j4","j5","j6"].map(id=>document.getElementById(id));
+    const poseInputs  = ["x","y","z","rx","ry","rz"].map(id=>document.getElementById(id));
+    for(const inp of jointInputs) inp.disabled = !jointOn;
+    for(const inp of poseInputs)  inp.disabled = jointOn;
+  }
+  function onCmdFmtChange(){ setEnabledByFmt(); }
+  function onSpeedPctInput(){
+    const v = document.getElementById("speedPct").value;
+    document.getElementById("speedPctText").textContent = `${v}%`;
+  }
+  function setCmdFmt(fmt){
+    const el = document.querySelector(`input[name="cmdFmt"][value="${fmt}"]`);
+    if (el){
+      el.checked = true;
+      setEnabledByFmt();
+    }
+  }
+  setEnabledByFmt();
+  onSpeedPctInput();
+  refreshMotionButtonsState();
+  installJogHoldHandlers();
+
+  async function postEx(url, timeoutMs = 2500){
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { ctrl.abort(); }, Math.max(50, timeoutMs | 0));
+    try{
+      const r = await fetch(url, { method:"POST", signal: ctrl.signal, cache: "no-store" });
+      const text = await r.text();
+      return { ok: r.ok, status: r.status, text };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function post(url, timeoutMs = 2500){
+    const ret = await postEx(url, timeoutMs);
+    return ret.text;
+  }
+
+  function ensureJogHeartbeatTimer(){
+    const desiredMs = (jogApiSupported === false) ? JOG_FALLBACK_INTERVAL_MS : JOG_DEFAULT_INTERVAL_MS;
+    if (jogHeartbeatTimer && jogHeartbeatIntervalMs === desiredMs) return;
+    if (jogHeartbeatTimer){
+      clearInterval(jogHeartbeatTimer);
+      jogHeartbeatTimer = null;
+    }
+    jogHeartbeatIntervalMs = desiredMs;
+    jogHeartbeatTimer = setInterval(() => { void sendJogHeartbeatOnce(); }, desiredMs);
+  }
+
+  function isMissingJogEndpoint(resp){
+    if (!resp) return false;
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) return true;
+    if (resp.ok) return false;
+    const txt = String(resp.text || "").toLowerCase();
+    return txt.includes("not found") || txt.includes("cannot post");
+  }
+
+  function getQModelNow(){
+    if (latestState && Array.isArray(latestState.q_model) && latestState.q_model.length >= 6){
+      const qModel = latestState.q_model.slice(0, 6).map(toNum);
+      if (qModel.every(Number.isFinite)) return qModel;
+    }
+    if (latestState && Array.isArray(latestState.q) && latestState.q.length >= 6){
+      const qHw = latestState.q.slice(0, 6).map(toNum);
+      if (qHw.every(Number.isFinite)) return qHw;
+    }
+    return null;
+  }
+
+  async function waitJogArmed(timeoutMs = 1200){
+    const t0 = Date.now();
+    while (Date.now() - t0 <= timeoutMs){
+      if (stateHmiJogArmed(latestState)) return true;
+      try{
+        const r = await fetch(API.state, { cache: "no-store" });
+        if (r.ok){
+          const s = await r.json();
+          latestState = s;
+          refreshMotionButtonsState();
+          if (stateHmiJogArmed(s)) return true;
+        }
+      } catch (_) {}
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+    return stateHmiJogArmed(latestState);
+  }
+
+  async function sendLegacyJogOnce(sess){
+    const dt = JOG_FALLBACK_DT_S;
+    if (sess.type === "joint"){
+      const qNow = getQModelNow();
+      if (!qNow){
+        jogHeartbeatNotReadyConsec += 1;
+        return;
+      }
+      const qTarget = qNow.map((v, i) => v + sess.vec[i] * dt);
+      const ret = await post(`${API.movej}?space=model&q=${encodeURIComponent(qTarget.join(","))}`, 900);
+      if (String(ret).trim() === "ok"){
+        jogHeartbeatNotReadyConsec = 0;
+      } else {
+        jogHeartbeatNotReadyConsec += 1;
+      }
+      return;
+    }
+    if (sess.type === "cart"){
+      const delta = sess.vec.map(v => v * dt);
+      const ret = await post(`${API.hmiBase}?p=${encodeURIComponent(delta.join(","))}`, 900);
+      if (String(ret).trim() === "ok"){
+        jogHeartbeatNotReadyConsec = 0;
+      } else {
+        jogHeartbeatNotReadyConsec += 1;
+      }
+    }
+  }
+
+  async function sendJogHeartbeatOnce(){
+    if (!jogSession || jogHeartbeatBusy) return;
+    const epoch = jogSessionEpoch;
+    const sess = jogSession;
+    jogHeartbeatBusy = true;
+    try{
+      const sidParam = `sid=${encodeURIComponent(String(sess.sid))}`;
+      let nativeRet = null;
+      if (jogApiSupported !== false){
+        if (sess.type === "joint"){
+          nativeRet = await postEx(`${API.jogJointStart}?space=model&${sidParam}&v=${encodeURIComponent(sess.vec.join(","))}`, 350);
+        } else if (sess.type === "cart"){
+          nativeRet = await postEx(`${API.jogCartStart}?${sidParam}&twist=${encodeURIComponent(sess.vec.join(","))}`, 350);
+        }
+      }
+      if (epoch !== jogSessionEpoch || !jogSession || jogSession !== sess) return;
+
+      if (nativeRet && isMissingJogEndpoint(nativeRet)){
+        jogApiSupported = false;
+        ensureJogHeartbeatTimer();
+        if (!jogLegacyHintLogged){
+          jogLegacyHintLogged = true;
+          log("检测到旧版后端(无 /api/jog_* )，已切换兼容点动模式");
+        }
+      } else if (nativeRet){
+        jogApiSupported = true;
+        const retTrim = String(nativeRet.text).trim();
+        if (retTrim === "e_stop_latched"){
+          jogHeartbeatNotReadyConsec = 0;
+          await stopJogSession(false);
+          log("连续点动拒绝: 急停锁存中，请先解除急停");
+          return;
+        }
+        if (retTrim === "motion_not_ready"){
+          jogHeartbeatNotReadyConsec += 1;
+          if (jogHeartbeatNotReadyConsec >= JOG_HEARTBEAT_NOT_READY_MAX){
+            await stopJogSession(false);
+            log("连续点动停止: 控制器持续未就绪（motion_ready=false）");
+          }
+          return;
+        }
+        if (retTrim === "stale_sid"){
+          jogHeartbeatNotReadyConsec = 0;
+          await stopJogSession(false);
+          log("连续点动会话已过期，已自动停止");
+          return;
+        }
+        if (nativeRet.ok && retTrim === "ok"){
+          jogHeartbeatNotReadyConsec = 0;
+          return;
+        }
+        // Handle non-2xx or unknown responses as heartbeat failures.
+        jogHeartbeatNotReadyConsec += 1;
+        const shouldLogDetail =
+          (jogHeartbeatNotReadyConsec === 1) ||
+          (jogHeartbeatNotReadyConsec === JOG_HEARTBEAT_NOT_READY_MAX - 1);
+        if (shouldLogDetail){
+          const body = retTrim.length > 0 ? retTrim : "<empty>";
+          log(`连续点动心跳异常响应: status=${nativeRet.status}, body=${body}`);
+        }
+        if (jogHeartbeatNotReadyConsec >= JOG_HEARTBEAT_NOT_READY_MAX){
+          await stopJogSession(false);
+          log("连续点动停止: 控制器持续异常响应");
+        }
+        return;
+      }
+
+      if (jogApiSupported === false){
+        await sendLegacyJogOnce(sess);
+        if (epoch !== jogSessionEpoch || !jogSession || jogSession !== sess) return;
+        if (jogHeartbeatNotReadyConsec >= JOG_HEARTBEAT_NOT_READY_MAX){
+          await stopJogSession(false);
+          log("兼容点动停止: 命令连续失败，请检查控制器状态");
+        }
+      }
+    } catch (e){
+      jogHeartbeatNotReadyConsec += 1;
+      if (jogHeartbeatNotReadyConsec >= JOG_HEARTBEAT_NOT_READY_MAX){
+        await stopJogSession(false);
+        log("连续点动停止: 通信异常");
+      }
+      log(`连续点动心跳异常: ${String(e)}`);
+    } finally {
+      jogHeartbeatBusy = false;
+    }
+  }
+
+  async function stopJogSession(logStop = true){
+    if (!jogSession && !jogHeartbeatTimer) return;
+    jogHoldPressed = false;
+    const sess = jogSession;
+    const stopUrl = (jogApiSupported === false)
+      ? API.hmiStop
+      : ((sess && Number.isInteger(sess.sid))
+         ? `${API.jogStop}?sid=${encodeURIComponent(String(sess.sid))}`
+         : API.jogStop);
+    jogSessionEpoch += 1;
+    if (jogHeartbeatTimer){
+      clearInterval(jogHeartbeatTimer);
+      jogHeartbeatTimer = null;
+    }
+    jogSession = null;
+    jogSessionStartTs = 0;
+    jogHeartbeatNotReadyConsec = 0;
+    jogMotionNotReadySinceTs = 0;
+    jogHeartbeatIntervalMs = JOG_DEFAULT_INTERVAL_MS;
+    try{
+      await post(stopUrl, 300);
+    } catch(_) {
+      try { await post(stopUrl, 300); } catch(_) {}
+    }
+    if (logStop) log("连续点动停止");
+    refreshMotionButtonsState();
+  }
+
+  async function startJogSession(type, vec, logLine){
+    const vecOk = Array.isArray(vec) && vec.length === 6 && vec.every(v => Number.isFinite(v));
+    if (!vecOk){
+      log("连续点动失败: 指令向量非法");
+      return false;
+    }
+    if (latestState && stateEstopLatched(latestState)){
+      log("连续点动拒绝: 急停锁存中，请先解除急停");
+      return false;
+    }
+    if (latestState && !stateMotionReady(latestState)){
+      log("连续点动拒绝: 控制器未就绪（motion_ready=false）");
+      return false;
+    }
+    if (latestState && latestState.running && !stateJogActive(latestState)){
+      log("连续点动忽略: 当前有离散轨迹在运行，请先停止");
+      return false;
+    }
+    const sameSession = !!(jogSession &&
+                           jogSession.type === type &&
+                           jogSession.vec.length === 6 &&
+                           jogSession.vec.every((v, i) => Math.abs(v - vec[i]) < 1e-12));
+    if (!sameSession){
+      await stopJogSession(false);
+      jogSessionEpoch += 1;
+      const sid = ++jogSessionSidSeed;
+      jogSession = { type, vec: vec.slice(0, 6), sid };
+      jogSessionStartTs = Date.now();
+      jogHeartbeatNotReadyConsec = 0;
+      jogMotionNotReadySinceTs = 0;
+      const epoch = jogSessionEpoch;
+      const sess = jogSession;
+      await post(`${API.src}?m=hmi`, 1200);
+      if (epoch !== jogSessionEpoch || !jogSession || jogSession !== sess) return false;
+      const startRet = await post(API.start, 1200);
+      if (epoch !== jogSessionEpoch || !jogSession || jogSession !== sess) return false;
+      if (String(startRet).trim() === "e_stop_latched"){
+        await stopJogSession(false);
+        log("连续点动拒绝: 急停锁存中，请先解除急停");
+        return false;
+      }
+      if (String(startRet).trim() === "motion_not_ready"){
+        await stopJogSession(false);
+        log("连续点动拒绝: 控制器未就绪（motion_ready=false）");
+        return false;
+      }
+      const armed = await waitJogArmed(1200);
+      if (epoch !== jogSessionEpoch || !jogSession || jogSession !== sess) return false;
+      if (!armed){
+        await stopJogSession(false);
+        log("连续点动拒绝: 启动未就绪（hmi_motion_enabled=false）");
+        return false;
+      }
+      if (logLine) log(logLine);
+      refreshMotionButtonsState();
+    }
+    await sendJogHeartbeatOnce();
+    ensureJogHeartbeatTimer();
+    return true;
+  }
+
+  async function apiSetSpeedPct(){
+    const v = document.getElementById("speedPct").value;
+    const t = await post(`${API.speedPct}?v=${encodeURIComponent(v)}`);
+    log(`速度比例 -> ${v}% (${t.trim()})`);
+  }
+
+  function normalizeBaseDeltaInput(rawVals){
+    if (!Array.isArray(rawVals) || rawVals.length !== 6) return null;
+    const out = rawVals.map(toNum);
+    if (out.some(v => !Number.isFinite(v))) return null;
+
+    let xyzHint = "m";
+    let rotHint = "rad";
+    const maxAbsXYZ = Math.max(Math.abs(out[0]), Math.abs(out[1]), Math.abs(out[2]));
+    const maxAbsRot = Math.max(Math.abs(out[3]), Math.abs(out[4]), Math.abs(out[5]));
+
+    // Compatibility fallback: many HMIs enter BASE translation in mm.
+    if (maxAbsXYZ > 1.5 && maxAbsXYZ <= 5000.0){
+      out[0] /= 1000.0;
+      out[1] /= 1000.0;
+      out[2] /= 1000.0;
+      xyzHint = "mm->m";
+    }
+    // Compatibility fallback: many HMIs enter rotation in deg.
+    if (maxAbsRot > (2.0 * Math.PI + 0.2) && maxAbsRot <= 720.0){
+      out[3] = degToRad(out[3]);
+      out[4] = degToRad(out[4]);
+      out[5] = degToRad(out[5]);
+      rotHint = "deg->rad";
+    }
+    return { values: out, hint: `${xyzHint}, ${rotHint}` };
+  }
+
+  async function apiRunInternal(){
+    const fmt = getCmdFmt();
+    if (!guardRunTrigger()){
+      return;
+    }
+      if (latestState && stateEstopLatched(latestState)){
+        log("运行拒绝: 急停锁存中，请先解除急停");
+        return;
+      }
+      if (latestState && !stateMotionReady(latestState)){
+        log("运行拒绝: 控制器未就绪（motion_ready=false）");
+        return;
+      }
+    await stopJogSession(false);
+    motionInterlockUntilTs = Date.now() + 1500;
+    refreshMotionButtonsState();
+    const opMode = document.getElementById("opModeSel").value;
+    if (opMode === "auto_mode"){
+      const t = await post(`${API.src}?m=auto`);
+      log("切到 AUTO(PLC) -> " + t.trim());
+      return;
+    }
+
+    // "机器人调试" stays in pure HMI direct command mode; all other modes reuse the PLC case state machine.
+    if (opMode === "robot_debug"){
+      if (fmt === "joint"){
+        await post(`${API.src}?m=hmi`);
+        await post(API.start);
+        const q = [
+          document.getElementById("j1").value,
+          document.getElementById("j2").value,
+          document.getElementById("j3").value,
+          document.getElementById("j4").value,
+          document.getElementById("j5").value,
+          document.getElementById("j6").value
+        ].join(",");
+        await post(`${API.debugTarget}?fmt=joint&space=model&q=${encodeURIComponent(q)}`);
+        const t = await post(`${API.plc}?cmd=101`);
+        log("机器人调试 -> case 101 (PTP关节角) -> " + t.trim());
+      } else if (fmt === "base") {
+        const pRaw = [
+          document.getElementById("x").value,
+          document.getElementById("y").value,
+          document.getElementById("z").value,
+          document.getElementById("rx").value,
+          document.getElementById("ry").value,
+          document.getElementById("rz").value
+        ];
+        const normalized = normalizeBaseDeltaInput(pRaw);
+        if (!normalized){
+          log("机器人调试 -> BASE增量输入非法（请检查 X/Y/Z/RX/RY/RZ）");
+          return;
+        }
+        const t = await post(`${API.hmiBase}?p=${encodeURIComponent(normalized.values.join(","))}`);
+        log(`机器人调试 -> case 102 (BASE增量) -> ${t.trim()} | 输入单位推断: ${normalized.hint}`);
+      } else {
+        log("机器人调试当前只支持 关节角(case101) 和 BASE增量(case102)");
+      }
+      return;
+    }
+
+    const plcCase = PLC_CASE_MAP[opMode];
+    if (plcCase === undefined){
+      log("未配置的操作模式: " + opMode);
+      return;
+    }
+    if (plcCase === 400){
+      const t = await post(API.hmiHandeye);
+      log(`触发 PLC case 400 (手眼标定) -> ${t.trim()}`);
+      return;
+    }
+    if (fmt !== "joint"){
+      log(`提示: 当前操作模式(${opMode})走 PLC case，已忽略指令格式(${fmt})输入`);
+    }
+    await post(`${API.src}?m=hmi`);
+    await post(API.start);
+    const t = await post(`${API.plc}?cmd=${encodeURIComponent(plcCase)}`);
+    log(`触发 PLC case ${plcCase} -> ${t.trim()}`);
+  }
+  async function apiRun(){
+    await withMotionCommandLock("运行", async ()=> {
+      await apiRunInternal();
+    });
+  }
+  async function apiVisualCalib(){
+    await withMotionCommandLock("视觉标定", async ()=> {
+      if (!guardRunTrigger()){
+        return;
+      }
+      if (latestState && stateEstopLatched(latestState)){
+        log("视觉标定拒绝: 急停锁存中，请先解除急停");
+        return;
+      }
+      if (latestState && !stateMotionReady(latestState)){
+        log("视觉标定拒绝: 控制器未就绪（motion_ready=false）");
+        return;
+      }
+      await stopJogSession(false);
+      const opModeSel = document.getElementById("opModeSel");
+      if (opModeSel) opModeSel.value = "camera_calib_case400";
+      const t = await post(API.hmiHandeye);
+      motionInterlockUntilTs = Date.now() + 1200;
+      refreshMotionButtonsState();
+      log(`视觉标定(case400)启动 -> ${String(t).trim()}（自动采集并标定）`);
+    });
+  }
+  async function apiRunBaseIncrement(){
+    await withMotionCommandLock("BASE增量", async ()=> {
+      if (!guardRunTrigger()){
+        return;
+      }
+      if (latestState && stateEstopLatched(latestState)){
+        log("BASE增量拒绝: 急停锁存中，请先解除急停");
+        return;
+      }
+      if (latestState && !stateMotionReady(latestState)){
+        log("BASE增量拒绝: 控制器未就绪（motion_ready=false）");
+        return;
+      }
+      await stopJogSession(false);
+      setCmdFmt("base");
+      const raw = [
+        document.getElementById("x").value,
+        document.getElementById("y").value,
+        document.getElementById("z").value,
+        document.getElementById("rx").value,
+        document.getElementById("ry").value,
+        document.getElementById("rz").value
+      ];
+      const normalized = normalizeBaseDeltaInput(raw);
+      if (!normalized){
+        log("BASE增量执行失败: 输入非法（请检查 X/Y/Z/RX/RY/RZ）");
+        return;
+      }
+      const t = await post(`${API.hmiBase}?p=${encodeURIComponent(normalized.values.join(","))}`);
+      const ret = String(t).trim();
+      if (ret === "e_stop_latched"){
+        log("BASE增量拒绝: 急停锁存中，请先解除急停");
+        return;
+      }
+      if (ret === "motion_not_ready"){
+        log("BASE增量拒绝: 控制器未就绪（motion_ready=false）");
+        return;
+      }
+      motionInterlockUntilTs = Date.now() + 1200;
+      refreshMotionButtonsState();
+      log(`BASE增量执行(case102) -> ${ret} | 输入单位推断: ${normalized.hint}`);
+    });
+  }
+  async function apiStop(){
+    await stopJogSession(false);
+    const t = await post(API.hmiStop);
+    lastRunTriggerTs = 0;
+    motionInterlockUntilTs = 0;
+    refreshMotionButtonsState();
+    log("停止 -> " + t.trim());
+  }
+  async function apiEStop(){
+    await stopJogSession(false);
+    const t = await post(API.eStop);
+    lastRunTriggerTs = 0;
+    motionInterlockUntilTs = Date.now() + 1500;
+    refreshMotionButtonsState();
+    log("急停 -> " + t.trim());
+  }
+  async function apiEStopReset(){
+    const t = await post(API.eStopReset);
+    refreshMotionButtonsState();
+    log("解除急停 -> " + t.trim());
+  }
+  async function apiClearFault(){
+    const ok = window.confirm("确认清故障？请确保人员与设备处于安全状态。");
+    if (!ok){
+      log("已取消清故障");
+      return;
+    }
+    const t = await post(API.clearFault);
+    log("清故障 -> " + t.trim());
+  }
+  async function apiSetOpMode(){
+    const m = document.getElementById("opModeSel").value;
+    log("设置操作模式: " + m);
+  }
+
+  function setDot(el, ok){
+    if (!el) return;
+    el.classList.remove("ok","bad");
+    el.classList.add(ok ? "ok" : "bad");
+  }
+
+  function toNum(x){
+    const v = Number(x);
+    return Number.isFinite(v) ? v : NaN;
+  }
+  function parseFiniteInput(id){
+    return toNum(document.getElementById(id).value);
+  }
+  function fmt3(a){ return a.map(v => (Number.isFinite(v)? v.toFixed(3) : "NaN")).join(", "); }
+  function fmt6(a){ return a.map(v => (Number.isFinite(v)? v.toFixed(6) : "NaN")).join(", "); }
+  function degToRad(deg){ return deg * Math.PI / 180; }
+
+  function getJointInputValues(){
+    return ["j1","j2","j3","j4","j5","j6"].map(parseFiniteInput);
+  }
+
+  function setJointInputValues(arr){
+    const ids = ["j1","j2","j3","j4","j5","j6"];
+    for (let i = 0; i < 6; ++i){
+      const v = Number(arr[i]);
+      if (!Number.isFinite(v)) continue;
+      document.getElementById(ids[i]).value = v.toFixed(6);
+    }
+  }
+
+  async function apiJogJoint(jointIdx, dir){
+    const speed = parseFiniteInput("jointJogStepRad");
+    if (!Number.isFinite(speed) || speed <= 0){
+      log("关节点动失败: 速度必须是正数（rad/s）");
+      return;
+    }
+    const vel = [0,0,0,0,0,0];
+    vel[jointIdx] = dir * speed;
+    setCmdFmt("joint");
+    const ok = await startJogSession("joint",
+                                     vel,
+                                     `连续点动启动 J${jointIdx + 1}${dir > 0 ? "+" : "-"} ${speed}rad/s`);
+    if (!ok) return;
+  }
+
+  async function apiJogHoldStop(){
+    await stopJogSession(true);
+  }
+
+  function installJogHoldHandlers(){
+    const jogBtns = document.querySelectorAll(".jogBtn");
+    let activePointerId = null;
+    let activeButton = null;
+    jogBtns.forEach((btn)=>{
+      let jointIdx = Number(btn.getAttribute("data-joint"));
+      let dir = Number(btn.getAttribute("data-dir"));
+      if (!Number.isInteger(jointIdx) || jointIdx < 0 || jointIdx >= 6 || !(dir === 1 || dir === -1)){
+        const txt = (btn.textContent || "").trim();
+        const m = /^J([1-6])([+-])$/.exec(txt);
+        if (!m) return;
+        jointIdx = Number(m[1]) - 1;
+        dir = (m[2] === "+") ? 1 : -1;
+      }
+      const start = (ev) => {
+        if (ev) ev.preventDefault();
+        jogHoldPressed = true;
+        void apiJogJoint(jointIdx, dir);
+      };
+      const stop = (ev) => {
+        if (ev) ev.preventDefault();
+        jogHoldPressed = false;
+        void apiJogHoldStop();
+      };
+      btn.onpointerdown = (ev) => {
+        if (!ev || ev.button !== 0) return;
+        if (activePointerId !== null && activePointerId !== ev.pointerId) return;
+        activePointerId = ev.pointerId;
+        activeButton = btn;
+        if (btn.setPointerCapture){
+          try { btn.setPointerCapture(ev.pointerId); } catch (_) {}
+        }
+        start(ev);
+      };
+      btn.onpointerup = (ev) => {
+        if (activePointerId !== null && ev && ev.pointerId !== activePointerId) return;
+        activePointerId = null;
+        activeButton = null;
+        stop(ev);
+      };
+      btn.onpointercancel = (ev) => {
+        if (activePointerId !== null && ev && ev.pointerId !== activePointerId) return;
+        activePointerId = null;
+        activeButton = null;
+        stop(ev);
+      };
+      btn.onlostpointercapture = () => {
+        if (activeButton !== btn) return;
+        activePointerId = null;
+        activeButton = null;
+        void apiJogHoldStop();
+      };
+    });
+    document.addEventListener("pointerup", ()=>{
+      if (activePointerId === null) return;
+      jogHoldPressed = false;
+      activePointerId = null;
+      activeButton = null;
+      void apiJogHoldStop();
+    });
+    window.addEventListener("blur", ()=>{
+      if (activePointerId === null) return;
+      jogHoldPressed = false;
+      activePointerId = null;
+      activeButton = null;
+      void apiJogHoldStop();
+    });
+  }
+
+  function primeJointInputs(arr){
+    if (jointInputsPrimed) return;
+    if (!Array.isArray(arr) || arr.length < 6) return;
+    const ids = ["j1","j2","j3","j4","j5","j6"];
+    for (let i = 0; i < 6; ++i){
+      const v = Number(arr[i]);
+      if (!Number.isFinite(v)) return;
+      document.getElementById(ids[i]).value = v.toFixed(6);
+    }
+    jointInputsPrimed = true;
+  }
+
+  function fillPoseBox(boxId, arr){
+    const v = (Array.isArray(arr) && arr.length>=6) ? arr.map(toNum) : [NaN,NaN,NaN,NaN,NaN,NaN];
+    const pos = v.slice(0,3);
+    const rot = v.slice(3,6);
+    document.getElementById(boxId).textContent = `pos(m): ${fmt3(pos)}\nrot(rad): ${fmt6(rot)}`;
+  }
+
+  function fillJointBox(qModel, qHw){
+    const qm = (Array.isArray(qModel) && qModel.length>=6) ? qModel.map(toNum) : [NaN,NaN,NaN,NaN,NaN,NaN];
+    const qh = (Array.isArray(qHw) && qHw.length>=6) ? qHw.map(toNum) : [NaN,NaN,NaN,NaN,NaN,NaN];
+    const qh13 = qh.slice(0,3);
+    const qh46 = qh.slice(3,6);
+    const qm13 = qm.slice(0,3);
+    const qm46 = qm.slice(3,6);
+    document.getElementById("qBox").textContent =
+      `J1-3(hw rad): ${fmt6(qh13)}\n` +
+      `J4-6(hw rad): ${fmt6(qh46)}\n` +
+      `J1-3(model rad): ${fmt6(qm13)}\n` +
+      `J4-6(model rad): ${fmt6(qm46)}`;
+  }
+
+  async function pollState(){
+    try{
+      const r = await fetch(API.state);
+      const s = await r.json();
+      latestState = s;
+      const sidFloorRaw = Number(s && s.jog_sid_floor);
+      if (Number.isFinite(sidFloorRaw) && sidFloorRaw >= 0){
+        // Keep frontend sid monotonic with backend floor, especially after page reload.
+        const sidFloor = Math.min(Number.MAX_SAFE_INTEGER - 2, Math.floor(sidFloorRaw));
+        jogSessionSidSeed = Math.max(jogSessionSidSeed, sidFloor);
+      }
+      if (jogSession && !jogAutostopBusy){
+        const sessAge = Date.now() - jogSessionStartTs;
+        if (stateMotionReady(s)){
+          jogMotionNotReadySinceTs = 0;
+          jogHeartbeatNotReadyConsec = 0;
+        } else if (jogMotionNotReadySinceTs === 0){
+          jogMotionNotReadySinceTs = Date.now();
+        }
+        const inactiveTooLong = (!jogHoldPressed && sessAge > JOG_AUTO_STOP_INACTIVE_MS && !stateJogActive(s));
+        const notReadyTooLong = (!stateMotionReady(s) &&
+                                 jogMotionNotReadySinceTs > 0 &&
+                                 (Date.now() - jogMotionNotReadySinceTs > JOG_AUTO_STOP_NOT_READY_MS));
+        const shouldAutoStop = !!(stateEstopLatched(s) || notReadyTooLong || inactiveTooLong);
+        if (shouldAutoStop){
+          jogAutostopBusy = true;
+          try { await stopJogSession(false); }
+          finally { jogAutostopBusy = false; }
+        }
+      }
+
+      document.getElementById("runningText").textContent = s.running ? "RUNNING" : "STOPPED";
+      document.getElementById("opModeText").textContent = s.op_mode || "-";
+      document.getElementById("estopText").textContent = stateEstopLatched(s) ? "LATCHED" : "RELEASED";
+      const pct = Number(s.speed_pct ?? 20);
+      document.getElementById("speedPctActual").textContent = `${pct}%`;
+
+      fillJointBox(Array.isArray(s.q_model) ? s.q_model : s.q, s.q);
+      fillPoseBox("tcpBox", s.tcp);
+      fillPoseBox("camPoseBox", s.camera_pose);
+      primeJointInputs(Array.isArray(s.q_model) ? s.q_model : s.q);
+      if (document.activeElement !== document.getElementById("speedPct")){
+        document.getElementById("speedPct").value = pct;
+        document.getElementById("speedPctText").textContent = `${pct}%`;
+      }
+
+      setDot(document.getElementById("dotEthercat"), !!s.ethercat_connected);
+      setDot(document.getElementById("dotCamera"),   !!s.camera_connected);
+      setDot(document.getElementById("dotPLC"),      !!s.plc_connected);
+      refreshMotionButtonsState();
+
+      const raw = document.getElementById("rawBox");
+      if (raw) raw.textContent = JSON.stringify(s, null, 2);
+
+    } catch(e) {
+      latestState = null;
+      const estopText = document.getElementById("estopText");
+      if (estopText) estopText.textContent = "-";
+      setDot(document.getElementById("dotEthercat"), false);
+      setDot(document.getElementById("dotCamera"), false);
+      setDot(document.getElementById("dotPLC"), false);
+      refreshMotionButtonsState();
+    }
+    setTimeout(pollState, 200);
+  }
+  function pollVideo(){
+    const img = document.getElementById("camImg");
+    const ov = document.getElementById("videoOverlay");
+    if (!img){
+      setTimeout(pollVideo, 400);
+      return;
+    }
+    img.src = `${API.video}?t=${Date.now()}`;
+    if (ov){
+      const camOk = latestState ? !!latestState.camera_connected : false;
+      ov.textContent = camOk
+        ? "Video: /video_stub (connected)"
+        : "Video: /video_stub (camera not detected, auto retry)";
+    }
+    setTimeout(pollVideo, 220);
+  }
+  pollVideo();
+  pollState();
+</script>
+</body>
+</html>

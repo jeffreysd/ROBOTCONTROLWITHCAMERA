@@ -1,0 +1,36 @@
+{
+  "manifest_csv": "data/manifest.csv",
+  "intrinsics_json": "output/camera_intrinsics.json",
+  "output_dir": "output",
+  "board": {
+    "inner_corners_cols": 9,
+    "inner_corners_rows": 6,
+    "square_size_mm": 20.0
+  },
+  "pnp": {
+    "max_reprojection_error_px": 5.0,
+    "save_detection_debug": true
+  },
+  "robot_pose": {
+    "candidate_euler_sequences": [
+      "xyz",
+      "xzy",
+      "yxz",
+      "yzx",
+      "zxy",
+      "zyx",
+      "XYZ",
+      "XZY",
+      "YXZ",
+      "YZX",
+      "ZXY",
+      "ZYX"
+    ],
+    "candidate_angle_signs": [
+      [1, 1, 1]
+    ]
+  },
+  "selection": {
+    "minimum_samples": 8
+  }
+}
