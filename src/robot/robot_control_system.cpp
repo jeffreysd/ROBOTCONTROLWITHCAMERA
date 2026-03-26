@@ -356,6 +356,32 @@ bool EnableLegacyPathConditioningByDefault() {
     return GetEnvBoolOrDefault("SIMDIAG_CART_LEGACY_PATH_CONDITIONING", false);
 }
 
+bool EnableSystemLegacyPathConditioning() {
+    // Keep system-layer path conditioning disabled by default.
+    // Primary conditioning lives in CartesianMotionPlanner; this avoids
+    // double-conditioning the same joint path across layers.
+    return GetEnvBoolOrDefault(
+        "SIMDIAG_CART_SYSTEM_LEGACY_PATH_CONDITIONING",
+        EnableLegacyPathConditioningByDefault());
+}
+
+bool EnableMoveLGateRecovery() {
+    // Gate-recovery is an experimental second-pass retime. Keep opt-in to
+    // preserve a single default planning chain and avoid policy conflicts.
+    return GetEnvBoolOrDefault("SIMDIAG_MOVEL_GATE_RECOVERY_ENABLE", false);
+}
+
+bool EnableMoveLPrepFallback() {
+    // Keep one robust fallback path available by default.
+    return GetEnvBoolOrDefault("SIMDIAG_MOVEL_PREP_FALLBACK_ENABLE", true);
+}
+
+bool EnableMoveLApproachFallback() {
+    // Approach-pose fallback is expensive and can conflict with prep fallback.
+    // Keep it opt-in for diagnostics.
+    return GetEnvBoolOrDefault("SIMDIAG_MOVEL_APPROACH_FALLBACK_ENABLE", false);
+}
+
 void ApplyNearSingularXYDegradeProfile(const QModel& q_start_model,
                                        const MoveLMotionShapeInfo& motion_shape,
                                        CartesianMotionPlanRequest* request,
@@ -2383,9 +2409,7 @@ void ConditionCartesianCombinedPath(const JointSpaceMapper& mapper, JointPath* p
     if (path == nullptr || path->q_knots.size() < 2) {
         return;
     }
-    const bool unified_conditioning =
-        GetEnvBoolOrDefault("SIMDIAG_CART_UNIFIED_PATH_CONDITIONING", false);
-    const bool legacy_conditioning = EnableLegacyPathConditioningByDefault();
+    const bool legacy_conditioning = EnableSystemLegacyPathConditioning();
     const bool strict_line_active = GetEnvBoolOrDefault("ROBOT_MOVEL_STRICT_ENABLE", false);
     const bool strict_dense_line =
         strict_line_active && GetEnvBoolOrDefault("SIMDIAG_CART_STRICT_DENSE_LINE", true);
@@ -2394,21 +2418,16 @@ void ConditionCartesianCombinedPath(const JointSpaceMapper& mapper, JointPath* p
         // Joint-space conditioning can improve robustness but may bend the final TCP line.
         return;
     }
-    if (unified_conditioning) {
-        // Unified conditioning is handled in cartesian_motion_planner main chain.
-        // Keep only wrap-consistency fix here to avoid re-introducing heuristic path edits.
-        UnwrapEquivalentJointsForCartesian(mapper, path);
-        return;
-    }
+
+    // Default system-layer behavior: only enforce wrap consistency.
+    // Main planner owns conditioning policy to avoid double shaping.
+    UnwrapEquivalentJointsForCartesian(mapper, path);
     if (!legacy_conditioning) {
-        // Default pass-through: keep only wrap consistency and avoid legacy edits.
-        UnwrapEquivalentJointsForCartesian(mapper, path);
         return;
     }
     const JointPath raw = *path;
     const JointPathRiskMetrics before = AnalyzeJointPathRisk(raw);
 
-    UnwrapEquivalentJointsForCartesian(mapper, path);
     SuppressLowNetOscillationJointsForCartesian(path);
     SmoothHighOscillationJointsForCartesian(path);
     MergeNearCollinearJointPath(path, 0.02, 0.02, 0.012, 3);
@@ -2990,6 +3009,10 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
     const bool strict_log = strict_cfg.log || diag_log;
     bool allow_online_retime =
         !(strict_line_active && strict_cfg.disable_online_retime);
+    const bool enable_gate_recovery =
+        allow_online_retime && EnableMoveLGateRecovery();
+    const bool enable_prep_fallback = EnableMoveLPrepFallback();
+    const bool enable_approach_fallback = EnableMoveLApproachFallback();
     const bool near_singular_xy_translation =
         IsNearSingularXYTranslationRequest(strict_line_active,
                                            motion_shape,
@@ -3103,6 +3126,9 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                   << " disable_fast=" << (strict_cfg.disable_industrial_fast ? 1 : 0)
                   << " disable_prep_fallback=" << (strict_cfg.disable_prep_fallback ? 1 : 0)
                   << " disable_online_retime=" << (strict_cfg.disable_online_retime ? 1 : 0)
+                  << " gate_recover=" << (enable_gate_recovery ? 1 : 0)
+                  << " prep_fallback=" << (enable_prep_fallback ? 1 : 0)
+                  << " approach_fallback=" << (enable_approach_fallback ? 1 : 0)
                   << " min_sigma_hard=" << strict_cfg.min_sigma_hard
                   << " max_line_dev_m=" << strict_cfg.max_line_dev_m
                   << " max_end_pos_err_m=" << strict_cfg.max_end_pos_err_m
@@ -3188,7 +3214,7 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                 }
             }
         }
-        if (allow_online_retime && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
+        if (enable_gate_recovery && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
             std::string recover_detail;
             if (TryRecoverMoveLTrajectoryGate(time_parameterizer_,
                                               mapper_,
@@ -3243,18 +3269,24 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                   << "\n" << std::flush;
     }
 
-    const bool disable_all_fallback =
+    const bool disable_prep_fallback =
+        (!enable_prep_fallback) ||
         GetEnvBoolOrDefault("SIMDIAG_CART_DISABLE_PREP_FALLBACK", false) ||
         (strict_line_active && strict_cfg.disable_prep_fallback);
+    const bool disable_approach_fallback =
+        (!enable_approach_fallback) ||
+        GetEnvBoolOrDefault("SIMDIAG_CART_DISABLE_APPROACH_FALLBACK", false);
+    const bool disable_all_fallback =
+        disable_prep_fallback && disable_approach_fallback;
     if (primary_failed && disable_all_fallback) {
         if (error) {
             const std::string base = (out->reason.empty() ? "primary_plan_failed" : out->reason);
-            *error = base + " | prep_pose_fallback=disabled";
+            *error = base + " | prep_pose_fallback=disabled | approach_fallback=disabled";
         }
         out->ok = false;
         out->fail_code = CartesianMotionPlanFailCode::CartesianFailure;
         if (out->reason.empty()) {
-            out->reason = "prep_pose_fallback_disabled";
+            out->reason = "fallback_disabled";
         }
         return false;
     }
@@ -3264,6 +3296,7 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
     const bool short_translation_dominant_move =
         pos_dist >= 0.02 && pos_dist <= 0.08 && rot_dist <= 0.12;
     const bool skip_prep_library_fallback =
+        disable_prep_fallback ||
         GetEnvBoolOrDefault("ROBOT_MOVEL_SKIP_PREP_LIBRARY_FALLBACK",
                             false);
     const bool primary_rotation_drift_failure =
@@ -3587,7 +3620,7 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                                       (strict_reason.empty() ? std::string("strict_line_audit_failed")
                                                              : strict_reason);
             }
-            if (allow_online_retime && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
+            if (enable_gate_recovery && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
                 std::string recover_detail;
                 if (TryRecoverMoveLTrajectoryGate(time_parameterizer_,
                                                   mapper_,
@@ -3659,20 +3692,22 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
         }
     }
 
-    if (!fk_.ComputeTcpPose(q_start_model, &start_tcp, &start_fk_error)) {
-        return false;
-    }
+    std::string fallback_error = "approach_fallback_disabled";
+    if (!disable_approach_fallback) {
+        if (!fk_.ComputeTcpPose(q_start_model, &start_tcp, &start_fk_error)) {
+            return false;
+        }
 
-    std::string approach_error;
-    const std::array<double, 5> retreat_candidates{{0.01, 0.02, 0.03, 0.05, 0.08}};
-    const std::array<IkTaskMode, 3> approach_modes{{
-        IkTaskMode::Full6D,
-        IkTaskMode::HoldOrientation,
-        IkTaskMode::PositionOnly,
-    }};
+        std::string approach_error;
+        const std::array<double, 5> retreat_candidates{{0.01, 0.02, 0.03, 0.05, 0.08}};
+        const std::array<IkTaskMode, 3> approach_modes{{
+            IkTaskMode::Full6D,
+            IkTaskMode::HoldOrientation,
+            IkTaskMode::PositionOnly,
+        }};
 
-    std::string fallback_error = "approach_pose_fallback_failed";
-    for (double retreat_m : retreat_candidates) {
+        fallback_error = "approach_pose_fallback_failed";
+        for (double retreat_m : retreat_candidates) {
         if (fallback_elapsed_ms() >= fallback_budget_ms) {
             fallback_error = "fallback_budget_timeout_ms=" + std::to_string(fallback_budget_ms);
             break;
@@ -3842,7 +3877,7 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                                                     : strict_reason);
             continue;
         }
-        if (allow_online_retime && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
+        if (enable_gate_recovery && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
             std::string recover_detail;
             if (TryRecoverMoveLTrajectoryGate(time_parameterizer_,
                                               mapper_,
@@ -3876,7 +3911,11 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                 traj_quality_error += " | " + recover_detail;
             }
         }
-        fallback_error = "approach_" + traj_quality_error;
+            fallback_error = "approach_" + traj_quality_error;
+        }
+    } else if (diag_log) {
+        std::cout << "[MoveLDiag][System] approach_fallback disabled by default\n"
+                  << std::flush;
     }
 
     if (error) {
@@ -3987,6 +4026,9 @@ bool RobotControlSystem::PlanCartesianMotionIndustrialFast(const QModel& q_start
     const bool strict_log = strict_cfg.log || diag_log;
     bool allow_online_retime =
         !(strict_line_active && strict_cfg.disable_online_retime);
+    const bool enable_gate_recovery =
+        allow_online_retime && EnableMoveLGateRecovery();
+    const bool enable_prep_fallback = EnableMoveLPrepFallback();
     const bool near_singular_xy_translation =
         IsNearSingularXYTranslationRequest(strict_line_active,
                                            motion_shape,
@@ -4161,7 +4203,7 @@ bool RobotControlSystem::PlanCartesianMotionIndustrialFast(const QModel& q_start
                                  (strict_reason.empty() ? std::string("strict_line_audit_failed")
                                                         : strict_reason);
                 }
-                if (allow_online_retime && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
+                if (enable_gate_recovery && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
                     std::string recover_detail;
                     if (TryRecoverMoveLTrajectoryGate(time_parameterizer_,
                                                       mapper_,
@@ -4208,15 +4250,19 @@ bool RobotControlSystem::PlanCartesianMotionIndustrialFast(const QModel& q_start
         }
     }
 
-    if (strict_line_active && strict_cfg.disable_prep_fallback) {
+    if (!enable_prep_fallback ||
+        (strict_line_active && strict_cfg.disable_prep_fallback)) {
         if (diag_log || strict_log) {
-            std::cout << "[MoveLDiag][Strict] industrial_fast prep fallback disabled by policy\n"
+            std::cout << "[MoveLDiag][Strict] industrial_fast prep fallback disabled"
+                      << " strict_disable=" << (strict_line_active && strict_cfg.disable_prep_fallback ? 1 : 0)
+                      << " global_disable=" << (!enable_prep_fallback ? 1 : 0)
+                      << "\n"
                       << std::flush;
         }
-        if (error) *error = "strict_line prep_fallback_disabled";
+        if (error) *error = "industrial_fast prep_fallback_disabled";
         out->ok = false;
         out->fail_code = CartesianMotionPlanFailCode::CartesianFailure;
-        out->reason = "strict_line_prep_fallback_disabled";
+        out->reason = "industrial_fast_prep_fallback_disabled";
         return false;
     }
 
@@ -4355,7 +4401,7 @@ bool RobotControlSystem::PlanCartesianMotionIndustrialFast(const QModel& q_start
                                         target_tcp,
                                         cfg_.tcp_v_lin_limit_m_s,
                                         &traj_quality_error)) {
-        if (allow_online_retime && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
+        if (enable_gate_recovery && IsRecoverableMoveLTrajectoryGateReason(traj_quality_error)) {
             std::string recover_detail;
             if (TryRecoverMoveLTrajectoryGate(time_parameterizer_,
                                               mapper_,
