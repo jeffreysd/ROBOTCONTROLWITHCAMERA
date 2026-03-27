@@ -176,7 +176,7 @@ void ApplyTcpSpeedCapAtConfig(const DifferentialKinematicsService& diff_kin,
     }
 
     const double cap_scale = ClampScalar(
-        GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_CFG_SCALE", 0.95), 0.50, 1.00);
+        GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_CFG_SCALE", 1.00), 0.50, 1.00);
     const double gate_cap = tcp_v_lin_limit_m_s * cap_scale;
     if (tcp_speed_upper_bound <= gate_cap + 1e-9) {
         return;
@@ -214,10 +214,9 @@ void ApplyTcpSpeedCapAtConfig(const DifferentialKinematicsService& diff_kin,
 }
 
 bool EnableMoveLJointRiskHardGate() {
-    // Default to soft mode for generic MoveL chain: avoid hard-rejecting
-    // solvable paths by heuristic joint-risk rules. Coarse hard limits stay active
-    // in PassTranslationDominantMoveLHwGate and can still be tightened via env.
-    return GetEnvBoolOrDefault("ROBOT_MOVEL_JOINT_RISK_HARD_GATE", false);
+    // Keep translation-dominant joint-risk gate enabled by default so oscillatory
+    // joint-space paths are not silently accepted into execution.
+    return GetEnvBoolOrDefault("ROBOT_MOVEL_JOINT_RISK_HARD_GATE", true);
 }
 
 struct MoveLLineSemanticsRuntimeConfig {
@@ -366,8 +365,8 @@ bool EnableSystemLegacyPathConditioning() {
 }
 
 bool EnableMoveLGateRecovery() {
-    // Gate-recovery is an experimental second-pass retime. Keep opt-in to
-    // preserve a single default planning chain and avoid policy conflicts.
+    // Keep gate-recovery opt-in by default. Recovery remains available, but
+    // default path avoids unintended second-pass time-law replacement.
     return GetEnvBoolOrDefault("SIMDIAG_MOVEL_GATE_RECOVERY_ENABLE", false);
 }
 
@@ -377,9 +376,9 @@ bool EnableMoveLPrepFallback() {
 }
 
 bool EnableMoveLApproachFallback() {
-    // Approach-pose fallback is expensive and can conflict with prep fallback.
-    // Keep it opt-in for diagnostics.
-    return GetEnvBoolOrDefault("SIMDIAG_MOVEL_APPROACH_FALLBACK_ENABLE", false);
+    // Keep approach fallback enabled by default for robustness. It can be
+    // disabled explicitly when benchmarking strict single-pass behavior.
+    return GetEnvBoolOrDefault("SIMDIAG_MOVEL_APPROACH_FALLBACK_ENABLE", true);
 }
 
 void ApplyNearSingularXYDegradeProfile(const QModel& q_start_model,
@@ -1148,7 +1147,11 @@ bool BuildApproachPose(const pinocchio::SE3& start_tcp,
     }
 
     const Eigen::Vector3d dir = delta / dist;
-    const double retreat = ClampScalar(retreat_m, 0.005, 0.08);
+    // Keep default retreat moderate to avoid over-long approach segments that
+    // can distort time-law quality on short MoveL requests.
+    const double retreat_max_m = ClampScalar(
+        GetEnvDoubleOrDefault("SIMDIAG_MOVEL_APPROACH_RETREAT_MAX_M", 0.08), 0.02, 0.30);
+    const double retreat = ClampScalar(retreat_m, 0.005, retreat_max_m);
     *approach_tcp = target_tcp;
     approach_tcp->translation() = target_tcp.translation() - retreat * dir;
     return true;
@@ -1384,27 +1387,46 @@ bool PassMoveLTcpSpeedGate(const TrajectoryTimeParameterizer& time_parameterizer
         *metrics_out = metrics;
     }
 
-    // Keep a small reserve so runtime tracking noise does not exceed configured cap.
+    // Preserve configured TCP cap fidelity by default. Additional reserve remains opt-in.
     const double cap_scale = ClampScalar(
-        GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_SCALE", 0.98), 0.60, 1.00);
+        GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_SCALE", 1.00), 0.60, 1.00);
     const double gate_cap = tcp_v_lin_limit_m_s * cap_scale;
-    if (metrics.speed_peak_m_s > gate_cap + 1e-6) {
+    const double gate_rel_tol = ClampScalar(
+        GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_REL_TOL", 0.015), 0.0, 0.20);
+    const double gate_abs_tol_m_s = ClampScalar(
+        GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_ABS_TOL_M_S", 2e-4), 0.0, 0.02);
+    const double gate_tol_m_s =
+        std::max(gate_abs_tol_m_s, gate_rel_tol * std::max(1e-6, gate_cap));
+    if (metrics.speed_peak_m_s > gate_cap + gate_tol_m_s) {
         if (reason) {
             std::ostringstream oss;
             oss << "traj_gate speed_cap_exceeded peak=" << metrics.speed_peak_m_s
                 << " gate_cap=" << gate_cap
-                << " cfg_cap=" << tcp_v_lin_limit_m_s;
+                << " cfg_cap=" << tcp_v_lin_limit_m_s
+                << " tol=" << gate_tol_m_s;
             *reason = oss.str();
         }
         return false;
     }
+
+    const bool enable_too_slow_gate =
+        GetEnvBoolOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_ENABLE_TOO_SLOW", true);
+    const double throughput_peak_ratio_floor = ClampScalar(
+        GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_MIN_PEAK_RATIO_FOR_THROUGHPUT", 0.45),
+        0.05,
+        1.00);
+    const bool likely_low_speed_mode =
+        std::isfinite(metrics.speed_peak_m_s) &&
+        (metrics.speed_peak_m_s < gate_cap * throughput_peak_ratio_floor);
 
     // Reject pathological slow plans only when the request is close to pure
     // translation. Mixed translation+rotation can be legitimately slower due to
     // coupled joint limits, so throughput hard-gating there causes false rejects.
     const double min_progress_m = ClampScalar(
         GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_MIN_PROGRESS_M", 0.02), 0.0, 2.0);
-    if (enforce_min_throughput_gate &&
+    if (enable_too_slow_gate &&
+        !likely_low_speed_mode &&
+        enforce_min_throughput_gate &&
         std::isfinite(metrics.progress_m) &&
         metrics.progress_m >= min_progress_m) {
         const double max_time_factor = ClampScalar(
@@ -1495,6 +1517,12 @@ bool AnalyzeMoveLHwTrajectoryRisk(const JointSpaceMapper& mapper,
     Eigen::VectorXd q_prev = q_start_hw.v;
     Eigen::Array<double, 6, 1> prev_step = Eigen::Array<double, 6, 1>::Zero();
     Eigen::Array<int, 6, 1> has_prev_step = Eigen::Array<int, 6, 1>::Zero();
+    // Ignore tiny per-sample HW step noise when counting sign flips, otherwise
+    // near-zero wrist dithering can be misclassified as severe reverse motion.
+    const double sign_flip_step_min_rad = ClampScalar(
+        GetEnvDoubleOrDefault("ROBOT_MOVEL_RISK_SIGN_FLIP_STEP_MIN_RAD", 3.0e-4),
+        1.0e-6,
+        5.0e-3);
 
     for (const auto& pt : time_result.trajectory.points) {
         if (pt.q_model.v.size() != 6 || !pt.q_model.v.allFinite()) {
@@ -1517,7 +1545,7 @@ bool AnalyzeMoveLHwTrajectoryRisk(const JointSpaceMapper& mapper,
             out->total_variation_hw[i] += abs_step;
             out->max_abs_delta_hw[i] =
                 std::max(out->max_abs_delta_hw[i], std::abs(q[i] - q_start_hw.v[i]));
-            if (abs_step > 1e-6) {
+            if (abs_step > sign_flip_step_min_rad) {
                 if (has_prev_step[i] && prev_step[i] * step < 0.0) {
                     out->sign_flips[i] += 1;
                 }
@@ -1628,6 +1656,14 @@ bool PassTranslationDominantMoveLHwGate(const MoveLHwTrajectoryRiskMetrics& risk
     // For short translation-dominant incremental moves, critical wrist flips are
     // usually a branch artifact rather than a required motion component.
     if (move_dist_m <= 0.12) {
+        const double critical_reverse_min_net_rad = ClampScalar(
+            GetEnvDoubleOrDefault("ROBOT_MOVEL_RISK_CRITICAL_REVERSE_MIN_NET_RAD", 3.0e-3),
+            1.0e-4,
+            0.05);
+        const double critical_reverse_min_tv_rad = ClampScalar(
+            GetEnvDoubleOrDefault("ROBOT_MOVEL_RISK_CRITICAL_REVERSE_MIN_TV_RAD", 6.0e-3),
+            5.0e-4,
+            0.20);
         for (int j = 3; j < 6; ++j) {
             if (risk.sign_flips[j] <= 0) {
                 continue;
@@ -1636,6 +1672,9 @@ bool PassTranslationDominantMoveLHwGate(const MoveLHwTrajectoryRiskMetrics& risk
             const double tv = risk.total_variation_hw[j];
             const double tv_over_net =
                 (abs_net > 2e-3) ? (tv / abs_net) : (1.0 + tv / 2e-3);
+            const bool reverse_energy_significant =
+                (abs_net >= critical_reverse_min_net_rad) ||
+                (tv >= critical_reverse_min_tv_rad);
             const bool tiny_reverse_artifact =
                 (risk.sign_flips[j] == 1) &&
                 (abs_net <= 0.01) &&
@@ -1645,7 +1684,12 @@ bool PassTranslationDominantMoveLHwGate(const MoveLHwTrajectoryRiskMetrics& risk
                 (abs_net <= 0.012) &&
                 (tv <= 0.06) &&
                 (tv_over_net <= 1.8);
-            if (tiny_reverse_artifact || tiny_double_flip_artifact) {
+            const bool tiny_multi_flip_artifact =
+                (risk.sign_flips[j] >= 3 && risk.sign_flips[j] <= 8) &&
+                (abs_net <= 0.01) &&
+                (tv <= 0.06);
+            if (tiny_reverse_artifact || tiny_double_flip_artifact || tiny_multi_flip_artifact ||
+                !reverse_energy_significant) {
                 continue;
             }
             const bool severe_reverse =
@@ -1729,7 +1773,9 @@ bool IsRecoverableMoveLTrajectoryGateReason(const std::string& reason) {
            reason.find("traj_gate oscillation") != std::string::npos ||
            reason.find("traj_gate joint_guard") != std::string::npos ||
            reason.find("traj_gate hard_joint_guard") != std::string::npos ||
-           reason.find("traj_gate speed_cap_exceeded") != std::string::npos;
+           reason.find("traj_gate speed_cap_exceeded") != std::string::npos ||
+           reason.find("traj_gate too_slow") != std::string::npos ||
+           reason.find("traj_gate low_mean_speed") != std::string::npos;
 }
 
 struct MoveLGateRecoveryRank {
@@ -1769,9 +1815,17 @@ bool IsBetterMoveLGateRecoveryCandidate(const MoveLGateRecoveryCandidate& lhs,
     if (lhs.rank.speed_cap_pass != rhs.rank.speed_cap_pass) {
         return lhs.rank.speed_cap_pass;
     }
-    if (std::abs(lhs.rank.tcp_speed_ratio - rhs.rank.tcp_speed_ratio) > 1e-9) {
-        return lhs.rank.tcp_speed_ratio < rhs.rank.tcp_speed_ratio;
-    }
+    const double target_speed_ratio = ClampScalar(
+        GetEnvDoubleOrDefault("ROBOT_MOVEL_GATE_RECOVER_TARGET_SPEED_RATIO", 0.75), 0.20, 0.98);
+    const auto speed_score = [&](const MoveLGateRecoveryCandidate& c) {
+        if (!std::isfinite(c.rank.tcp_speed_ratio)) {
+            return std::numeric_limits<double>::infinity();
+        }
+        if (!c.rank.speed_cap_pass) {
+            return 10.0 + c.rank.tcp_speed_ratio;
+        }
+        return std::abs(c.rank.tcp_speed_ratio - target_speed_ratio);
+    };
     if (lhs.rank.max_sign_flips != rhs.rank.max_sign_flips) {
         return lhs.rank.max_sign_flips < rhs.rank.max_sign_flips;
     }
@@ -1783,6 +1837,11 @@ bool IsBetterMoveLGateRecoveryCandidate(const MoveLGateRecoveryCandidate& lhs,
     }
     if (std::abs(lhs.rank.total_time_s - rhs.rank.total_time_s) > 1e-9) {
         return lhs.rank.total_time_s < rhs.rank.total_time_s;
+    }
+    const double lhs_speed_score = speed_score(lhs);
+    const double rhs_speed_score = speed_score(rhs);
+    if (std::abs(lhs_speed_score - rhs_speed_score) > 1e-9) {
+        return lhs_speed_score < rhs_speed_score;
     }
     return lhs.slowdown_pass < rhs.slowdown_pass;
 }
@@ -1884,6 +1943,24 @@ bool TryRecoverMoveLTrajectoryGate(const TrajectoryTimeParameterizer& time_param
             (std::isfinite(cand.time_result.report.total_time_s) && cand.time_result.report.total_time_s > 0.0)
                 ? cand.time_result.report.total_time_s
                 : std::numeric_limits<double>::infinity();
+        if (cand.rank.gate_pass && cand.tcp_metrics.valid && std::isfinite(cand.tcp_metrics.progress_m)) {
+            const double gate_cap = std::max(1e-6, tcp_v_lin_limit_m_s * 0.98);
+            const double nominal_s = std::max(1e-6, cand.tcp_metrics.progress_m / gate_cap);
+            const double max_time_factor = ClampScalar(
+                GetEnvDoubleOrDefault("ROBOT_MOVEL_GATE_RECOVER_MAX_TIME_FACTOR", 3.0), 1.2, 20.0);
+            const double allowed_total_s = std::max(0.25, nominal_s * max_time_factor + 0.4);
+            if (cand.rank.total_time_s > allowed_total_s + 1e-6) {
+                cand.rank.gate_pass = false;
+                if (cand.gate_reason.empty()) {
+                    cand.gate_reason = "gate_recover_too_slow total_s=" + std::to_string(cand.rank.total_time_s) +
+                                       " allowed_s=" + std::to_string(allowed_total_s);
+                } else {
+                    cand.gate_reason += " | gate_recover_too_slow total_s=" +
+                                        std::to_string(cand.rank.total_time_s) +
+                                        " allowed_s=" + std::to_string(allowed_total_s);
+                }
+            }
+        }
 
         if (diag_log) {
             std::cout << "[MoveLDiag][GateRecover] variant=" << variant
@@ -2776,12 +2853,14 @@ TimeParameterizerConfig MakeCartesianSmoothTimeConfig(const TimeParameterizerCon
     cfg.min_segment_duration_s =
         std::max(cfg.min_segment_duration_s,
                  GetEnvDoubleOrDefault("SIMDIAG_CART_RUCKIG_MIN_SEGMENT_S", cfg.min_segment_duration_s));
+    // Keep low-speed reachable for strict TCP caps (e.g. 0.015 m/s @ 20%) by
+    // avoiding aggressive lower clamps on v/a/j limit scales.
     cfg.ruckig_velocity_limit_scale =
-        ClampScalar(GetEnvDoubleOrDefault("SIMDIAG_CART_RUCKIG_VEL_SCALE", cfg.ruckig_velocity_limit_scale), 0.05, 1.0);
+        ClampScalar(GetEnvDoubleOrDefault("SIMDIAG_CART_RUCKIG_VEL_SCALE", cfg.ruckig_velocity_limit_scale), 0.005, 1.0);
     cfg.ruckig_acceleration_limit_scale =
-        ClampScalar(GetEnvDoubleOrDefault("SIMDIAG_CART_RUCKIG_ACC_SCALE", cfg.ruckig_acceleration_limit_scale), 0.05, 1.0);
+        ClampScalar(GetEnvDoubleOrDefault("SIMDIAG_CART_RUCKIG_ACC_SCALE", cfg.ruckig_acceleration_limit_scale), 0.005, 1.0);
     cfg.ruckig_jerk_limit_scale =
-        ClampScalar(GetEnvDoubleOrDefault("SIMDIAG_CART_RUCKIG_JERK_SCALE", cfg.ruckig_jerk_limit_scale), 0.02, 1.0);
+        ClampScalar(GetEnvDoubleOrDefault("SIMDIAG_CART_RUCKIG_JERK_SCALE", cfg.ruckig_jerk_limit_scale), 0.005, 1.0);
     cfg.allow_backend_recovery =
         GetEnvBoolOrDefault("SIMDIAG_CART_TIME_BACKEND_RECOVERY_ENABLE", cfg.allow_backend_recovery);
     return cfg;
@@ -3109,6 +3188,20 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                                           strict_log,
                                           "near_singular_xy_degrade");
     }
+    if (motion_shape.translation_dominant && !strict_line_active) {
+        // Translation-dominant MoveL in wide workspace needs a slightly stronger
+        // IK/line-search budget to avoid unnecessary planner timeouts.
+        request.line_cfg.max_seed_candidates =
+            std::max(request.line_cfg.max_seed_candidates, 14);
+        request.line_cfg.max_subdivide_depth =
+            std::max(request.line_cfg.max_subdivide_depth, 5);
+        request.line_cfg.max_planning_time_ms =
+            std::max(request.line_cfg.max_planning_time_ms, 2600.0);
+        request.line_cfg.ik.max_iters =
+            std::max(request.line_cfg.ik.max_iters, 420);
+        request.line_cfg.ik.max_line_search_steps =
+            std::max(request.line_cfg.ik.max_line_search_steps, 14);
+    }
     if (diag_log) {
         std::cout << "[MoveLDiag][System] primary_plan begin pos_dist=" << pos_dist
                   << " rot_dist=" << rot_dist
@@ -3253,6 +3346,175 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
                 traj_quality_error += " | " + recover_detail;
             }
         }
+        if (traj_quality_error.find("speed_cap_exceeded") != std::string::npos &&
+            GetEnvBoolOrDefault("ROBOT_MOVEL_SPEEDCAP_RETIME_RECOVERY_ENABLE", true)) {
+            MoveLTcpSpeedGateMetrics speed_metrics;
+            std::string speed_reason;
+            const bool speed_ok = PassMoveLTcpSpeedGate(time_parameterizer_,
+                                                        fk_,
+                                                        out->time_result,
+                                                        request.tcp_v_lin_limit_m_s,
+                                                        false,
+                                                        &speed_metrics,
+                                                        &speed_reason);
+            const double cap_scale = ClampScalar(
+                GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_SCALE", 1.00), 0.60, 1.00);
+            const double gate_cap = request.tcp_v_lin_limit_m_s * cap_scale;
+            const double gate_rel_tol = ClampScalar(
+                GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_REL_TOL", 0.015), 0.0, 0.20);
+            const double gate_abs_tol_m_s = ClampScalar(
+                GetEnvDoubleOrDefault("ROBOT_MOVEL_TCP_SPEED_GATE_ABS_TOL_M_S", 2e-4), 0.0, 0.02);
+            const double gate_tol_m_s =
+                std::max(gate_abs_tol_m_s, gate_rel_tol * std::max(1e-6, gate_cap));
+            const double retime_target_scale = ClampScalar(
+                GetEnvDoubleOrDefault("ROBOT_MOVEL_SPEEDCAP_RETIME_TARGET_SCALE", 0.94), 0.80, 1.00);
+            const double retime_target_cap = gate_cap * retime_target_scale;
+            if (!speed_ok &&
+                speed_metrics.valid &&
+                std::isfinite(speed_metrics.speed_peak_m_s) &&
+                speed_metrics.speed_peak_m_s > gate_cap + gate_tol_m_s) {
+
+                TimeParameterizerConfig trial_cfg = request.time_cfg;
+                const auto apply_speed_shrink = [&](double shrink) {
+                    const double s = ClampScalar(shrink, 0.20, 0.98);
+                    trial_cfg.ruckig_velocity_limit_scale =
+                        ClampScalar(trial_cfg.ruckig_velocity_limit_scale * s, 0.01, 1.0);
+                    trial_cfg.ruckig_acceleration_limit_scale =
+                        ClampScalar(trial_cfg.ruckig_acceleration_limit_scale *
+                                        std::max(0.10, s * s),
+                                    0.01,
+                                    1.0);
+                    trial_cfg.ruckig_jerk_limit_scale =
+                        ClampScalar(trial_cfg.ruckig_jerk_limit_scale *
+                                        std::max(0.05, s * s * s),
+                                    0.005,
+                                    1.0);
+                };
+                apply_speed_shrink(0.985 * retime_target_cap / std::max(1e-9, speed_metrics.speed_peak_m_s));
+
+                const int max_retime_iters = std::max(
+                    1,
+                    GetEnvIntOrDefault("ROBOT_MOVEL_SPEEDCAP_RETIME_MAX_ITERS", 3));
+                bool recovered = false;
+                std::string final_retime_error;
+                for (int retime_iter = 0; retime_iter < max_retime_iters; ++retime_iter) {
+                    TimeParameterizationRequest trial_req;
+                    trial_req.joint_path = out->combined_joint_path;
+                    trial_req.cfg = trial_cfg;
+                    TimeParameterizationResult trial_result;
+                    std::string time_error;
+                    bool have_retry_result =
+                        time_parameterizer_.Parameterize(trial_req, &trial_result, &time_error);
+                    if (!have_retry_result && trial_cfg.backend == TimeParameterizationBackend::Ruckig &&
+                        GetEnvBoolOrDefault("ROBOT_MOVEL_SPEEDCAP_RETIME_SEPTIC_RETRY_ENABLE", true)) {
+                        TimeParameterizerConfig septic_cfg = trial_cfg;
+                        septic_cfg.backend = TimeParameterizationBackend::Septic;
+                        TimeParameterizationRequest septic_req = trial_req;
+                        septic_req.cfg = septic_cfg;
+                        std::string septic_time_error;
+                        if (time_parameterizer_.Parameterize(septic_req, &trial_result, &septic_time_error)) {
+                            have_retry_result = true;
+                            time_error.clear();
+                            if (diag_log) {
+                                std::cout << "[MoveLDiag][System] speedcap_retime_septic_retry ok"
+                                          << "\n" << std::flush;
+                            }
+                        } else if (!septic_time_error.empty()) {
+                            time_error = time_error.empty() ? septic_time_error
+                                                            : (time_error + " | septic_retry: " + septic_time_error);
+                        }
+                    }
+
+                    if (!have_retry_result) {
+                        final_retime_error = time_error;
+                        if (diag_log) {
+                            std::cout << "[MoveLDiag][System] speedcap_retime_time_fail iter="
+                                      << retime_iter << " reason=" << time_error
+                                      << "\n" << std::flush;
+                        }
+                        break;
+                    }
+
+                    std::string retry_quality_error;
+                    if (PassMoveLTimeResultQualityGate(mapper_,
+                                                       time_parameterizer_,
+                                                       fk_,
+                                                       trial_result,
+                                                       q_start_model,
+                                                       start_tcp,
+                                                       target_tcp,
+                                                       request.tcp_v_lin_limit_m_s,
+                                                       &retry_quality_error)) {
+                        TimeParameterizationResult prev_result = out->time_result;
+                        out->time_result = std::move(trial_result);
+                        std::string strict_reason;
+                        if (PassMoveLStrictLineSemanticsAudit(strict_cfg,
+                                                              motion_shape,
+                                                              fk_,
+                                                              *out,
+                                                              q_start_model,
+                                                              start_tcp,
+                                                              target_tcp,
+                                                              &strict_reason)) {
+                            if (diag_log) {
+                                std::cout << "[MoveLDiag][System] speedcap_retime_recovered"
+                                          << " iter=" << retime_iter
+                                          << " total_s " << prev_result.report.total_time_s
+                                          << "->" << out->time_result.report.total_time_s
+                                          << "\n" << std::flush;
+                            }
+                            recovered = true;
+                            break;
+                        }
+                        out->time_result = std::move(prev_result);
+                    }
+
+                    final_retime_error = retry_quality_error;
+                    MoveLTcpSpeedGateMetrics retry_speed_metrics;
+                    std::string retry_speed_reason;
+                    const bool retry_speed_ok = PassMoveLTcpSpeedGate(time_parameterizer_,
+                                                                      fk_,
+                                                                      trial_result,
+                                                                      request.tcp_v_lin_limit_m_s,
+                                                                      false,
+                                                                      &retry_speed_metrics,
+                                                                      &retry_speed_reason);
+                    if (diag_log) {
+                        std::cout << "[MoveLDiag][System] speedcap_retime_reject iter="
+                                  << retime_iter
+                                  << " reason=" << retry_quality_error
+                                  << " speed_ok=" << (retry_speed_ok ? 1 : 0)
+                                  << "\n" << std::flush;
+                    }
+                    if (retime_iter + 1 >= max_retime_iters ||
+                        retry_speed_ok ||
+                        !retry_speed_metrics.valid ||
+                        !std::isfinite(retry_speed_metrics.speed_peak_m_s) ||
+                        retry_speed_metrics.speed_peak_m_s <= retime_target_cap + gate_tol_m_s) {
+                        break;
+                    }
+                    const double extra_ratio =
+                        0.985 * retime_target_cap / std::max(1e-9, retry_speed_metrics.speed_peak_m_s);
+                    apply_speed_shrink(extra_ratio);
+                    if (diag_log) {
+                        std::cout << "[MoveLDiag][System] speedcap_retime_iterate"
+                                  << " iter=" << (retime_iter + 1)
+                                  << " peak=" << retry_speed_metrics.speed_peak_m_s
+                                  << " gate_cap=" << gate_cap
+                                  << " target_cap=" << retime_target_cap
+                                  << " shrink=" << extra_ratio
+                                  << "\n" << std::flush;
+                    }
+                }
+                if (recovered) {
+                    return true;
+                }
+                if (diag_log && !final_retime_error.empty()) {
+                    std::cout << "[MoveLDiag][System] speedcap_retime_failed reason="
+                              << final_retime_error << "\n" << std::flush;
+                }
+            }
+        }
         if (diag_log) {
             std::cout << "[MoveLDiag][System] primary_plan rejected by traj_gate reason="
                       << traj_quality_error << "\n" << std::flush;
@@ -3267,6 +3529,164 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
         std::cout << "[MoveLDiag][System] primary_plan fail reason="
                   << (error != nullptr ? *error : out->reason)
                   << "\n" << std::flush;
+    }
+
+    const bool translation_dominant_move =
+        pos_dist >= 0.02 && rot_dist <= 0.20;
+    const bool short_translation_dominant_move =
+        pos_dist >= 0.02 && pos_dist <= 0.08 && rot_dist <= 0.12;
+
+    if (translation_dominant_move &&
+        !strict_line_active &&
+        GetEnvBoolOrDefault("ROBOT_MOVEL_ROBUST_DIRECT_RETRY_ENABLE", true)) {
+        const std::string fail_text =
+            (error != nullptr && !error->empty()) ? *error : out->reason;
+        auto contains_token = [&](const char* token) {
+            return !fail_text.empty() && fail_text.find(token) != std::string::npos;
+        };
+        const bool likely_solver_timeout =
+            contains_token("timeout") ||
+            contains_token("line search failed") ||
+            contains_token("Precondition waypoint is unavailable");
+        const bool likely_quality_replan =
+            contains_token("traj_gate oscillation") ||
+            contains_token("traj_gate joint_guard") ||
+            contains_token("traj_gate critical_joint_reverse") ||
+            contains_token("traj_gate hard_joint_guard") ||
+            contains_token("traj_gate speed_cap_exceeded") ||
+            contains_token("traj_gate too_slow") ||
+            contains_token("traj_gate low_mean_speed");
+        if (!primary_ok || likely_quality_replan) {
+            CartesianMotionPlanRequest retry_request = request;
+            if (likely_solver_timeout) {
+                // Timeout recovery retry: prefer a slightly coarser line discretization
+                // over deeper/denser search to improve solve completion rate.
+                retry_request.line_cfg.interpolation.max_step_pos_m =
+                    std::max(retry_request.line_cfg.interpolation.max_step_pos_m, 0.012);
+                retry_request.line_cfg.interpolation.max_step_rot_rad =
+                    std::max(retry_request.line_cfg.interpolation.max_step_rot_rad, 0.06);
+                retry_request.line_cfg.interpolation.min_segments =
+                    std::max(4, std::min(retry_request.line_cfg.interpolation.min_segments, 12));
+                retry_request.line_cfg.max_planning_time_ms =
+                    std::max(retry_request.line_cfg.max_planning_time_ms, 3400.0);
+                retry_request.line_cfg.max_seed_candidates =
+                    std::max(retry_request.line_cfg.max_seed_candidates, 12);
+                retry_request.line_cfg.max_subdivide_depth =
+                    std::max(retry_request.line_cfg.max_subdivide_depth, 6);
+                retry_request.line_cfg.ik.max_iters =
+                    std::max(retry_request.line_cfg.ik.max_iters, 480);
+                retry_request.line_cfg.ik.max_line_search_steps =
+                    std::max(retry_request.line_cfg.ik.max_line_search_steps, 14);
+            } else {
+                // Trajectory-quality recovery retry: densify interpolation and search a
+                // cleaner IK path to reduce oscillation/ripple while keeping throughput.
+                retry_request.line_cfg.interpolation.max_step_pos_m =
+                    std::min(retry_request.line_cfg.interpolation.max_step_pos_m, 0.006);
+                retry_request.line_cfg.interpolation.max_step_rot_rad =
+                    std::min(retry_request.line_cfg.interpolation.max_step_rot_rad, 0.03);
+                retry_request.line_cfg.interpolation.min_segments =
+                    std::max(retry_request.line_cfg.interpolation.min_segments, 8);
+                retry_request.line_cfg.max_planning_time_ms =
+                    std::max(retry_request.line_cfg.max_planning_time_ms, 3600.0);
+                retry_request.line_cfg.max_seed_candidates =
+                    std::max(retry_request.line_cfg.max_seed_candidates, 16);
+                retry_request.line_cfg.max_subdivide_depth =
+                    std::max(retry_request.line_cfg.max_subdivide_depth, 6);
+                retry_request.line_cfg.ik.max_iters =
+                    std::max(retry_request.line_cfg.ik.max_iters, 520);
+                retry_request.line_cfg.ik.max_line_search_steps =
+                    std::max(retry_request.line_cfg.ik.max_line_search_steps, 16);
+            }
+            retry_request.line_cfg.ik.allow_soft_success = true;
+            retry_request.escape_cfg.allow_fallback_without_escape = true;
+            retry_request.escape_cfg.max_candidates =
+                std::max(retry_request.escape_cfg.max_candidates, 84);
+
+            CartesianMotionPlanResult retry_out;
+            std::string retry_error;
+            const auto t_retry_begin = std::chrono::steady_clock::now();
+            const bool retry_ok = motion_planner_.Plan(retry_request, &retry_out, &retry_error);
+            const double retry_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_retry_begin).count();
+            if (diag_log) {
+                std::cout << "[MoveLDiag][System] robust_direct_retry ok=" << (retry_ok ? 1 : 0)
+                          << " elapsed_ms=" << retry_ms
+                          << " reason="
+                          << (retry_out.reason.empty() ? retry_error : retry_out.reason)
+                          << "\n" << std::flush;
+            }
+            if (retry_ok) {
+                if (allow_online_retime) {
+                    ApplyOnlineMoveLStabilityPolicy(time_parameterizer_,
+                                                    retry_out.combined_joint_path,
+                                                    retry_request.time_cfg,
+                                                    retry_out.line_result.report.min_sigma_full,
+                                                    &retry_out);
+                }
+                std::string retry_quality_error;
+                if (PassMoveLTimeResultQualityGate(mapper_,
+                                                   time_parameterizer_,
+                                                   fk_,
+                                                   retry_out.time_result,
+                                                   q_start_model,
+                                                   start_tcp,
+                                                   target_tcp,
+                                                   retry_request.tcp_v_lin_limit_m_s,
+                                                   &retry_quality_error)) {
+                    std::string strict_reason;
+                    if (PassMoveLStrictLineSemanticsAudit(strict_cfg,
+                                                          motion_shape,
+                                                          fk_,
+                                                          retry_out,
+                                                          q_start_model,
+                                                          start_tcp,
+                                                          target_tcp,
+                                                          &strict_reason)) {
+                        *out = std::move(retry_out);
+                        return true;
+                    }
+                    retry_quality_error =
+                        strict_reason.empty() ? "strict_line_audit_failed" : strict_reason;
+                }
+                if (enable_gate_recovery && IsRecoverableMoveLTrajectoryGateReason(retry_quality_error)) {
+                    std::string recover_detail;
+                    if (TryRecoverMoveLTrajectoryGate(time_parameterizer_,
+                                                      mapper_,
+                                                      fk_,
+                                                      retry_out.combined_joint_path,
+                                                      retry_request.time_cfg,
+                                                      q_start_model,
+                                                      start_tcp,
+                                                      target_tcp,
+                                                      retry_request.tcp_v_lin_limit_m_s,
+                                                      &retry_out.time_result,
+                                                      &recover_detail,
+                                                      diag_log)) {
+                        std::string strict_reason;
+                        if (PassMoveLStrictLineSemanticsAudit(strict_cfg,
+                                                              motion_shape,
+                                                              fk_,
+                                                              retry_out,
+                                                              q_start_model,
+                                                              start_tcp,
+                                                              target_tcp,
+                                                              &strict_reason)) {
+                            *out = std::move(retry_out);
+                            return true;
+                        }
+                        retry_quality_error =
+                            strict_reason.empty() ? "strict_line_audit_failed" : strict_reason;
+                    }
+                    if (!recover_detail.empty()) {
+                        retry_quality_error += " | " + recover_detail;
+                    }
+                }
+                if (diag_log) {
+                    std::cout << "[MoveLDiag][System] robust_direct_retry rejected reason="
+                              << retry_quality_error << "\n" << std::flush;
+                }
+            }
+        }
     }
 
     const bool disable_prep_fallback =
@@ -3291,10 +3711,6 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
         return false;
     }
 
-    const bool translation_dominant_move =
-        pos_dist >= 0.02 && rot_dist <= 0.20;
-    const bool short_translation_dominant_move =
-        pos_dist >= 0.02 && pos_dist <= 0.08 && rot_dist <= 0.12;
     const bool skip_prep_library_fallback =
         disable_prep_fallback ||
         GetEnvBoolOrDefault("ROBOT_MOVEL_SKIP_PREP_LIBRARY_FALLBACK",
@@ -3320,7 +3736,7 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
     double fallback_budget_ms =
         (pos_dist >= 0.5) ? 2800.0 : ((pos_dist >= 0.25) ? 2200.0 : ((pos_dist >= 0.10) ? 1600.0 : 1200.0));
     if (translation_dominant_move) {
-        fallback_budget_ms = std::max(fallback_budget_ms, 2600.0);
+        fallback_budget_ms = std::max(fallback_budget_ms, 3200.0);
     }
     if (near_singular_xy_translation) {
         // Keep solve-time bounded while still allowing one robust fallback attempt.
@@ -3332,7 +3748,7 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
     if (short_translation_dominant_move && primary_oscillation_failure) {
         fallback_budget_ms = std::max(fallback_budget_ms, 3600.0);
     }
-    fallback_budget_ms = std::min(fallback_budget_ms, translation_dominant_move ? 3200.0 : 2600.0);
+    fallback_budget_ms = std::min(fallback_budget_ms, translation_dominant_move ? 4200.0 : 3000.0);
 
     std::string prep_fallback_error = "prep_pose_fallback_failed";
     std::vector<QHw> prep_library;
@@ -3363,6 +3779,44 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
     if (short_translation_dominant_move && primary_oscillation_failure) {
         prep_budget_ms = std::max(prep_budget_ms, 1200.0);
         prep_candidate_cap = std::max<std::size_t>(prep_candidate_cap, 18u);
+    }
+    {
+        // Budget scales with request complexity instead of fixed constants only.
+        const double pos_complexity = ClampScalar(pos_dist / 0.05, 0.0, 4.0);
+        const double rot_complexity = ClampScalar(rot_dist / 0.10, 0.0, 2.5);
+        double complexity_gain = 1.0 + 0.20 * pos_complexity + 0.25 * rot_complexity;
+        if (near_singular_xy_translation) {
+            complexity_gain += 0.45;
+        }
+        if (primary_failed) {
+            complexity_gain += 0.20;
+        }
+        if (primary_rotation_drift_failure || primary_oscillation_failure) {
+            complexity_gain += 0.20;
+        }
+
+        const double prep_floor_ms = translation_dominant_move ? 700.0 : 450.0;
+        const double prep_cap_ms = translation_dominant_move ? 2200.0 : 1600.0;
+        prep_budget_ms = ClampScalar(
+            std::max(prep_budget_ms, prep_floor_ms) * complexity_gain,
+            prep_floor_ms,
+            prep_cap_ms);
+
+        const double fallback_ratio =
+            near_singular_xy_translation ? 0.70 : (translation_dominant_move ? 0.58 : 0.45);
+        prep_budget_ms = std::min(
+            prep_budget_ms,
+            std::max(prep_floor_ms, fallback_budget_ms * fallback_ratio));
+        prep_budget_ms = std::min(
+            prep_budget_ms,
+            std::max(prep_floor_ms, fallback_budget_ms - 180.0));
+
+        const std::size_t adaptive_cap =
+            static_cast<std::size_t>(std::llround(6.0 + 4.0 * pos_complexity + 2.0 * rot_complexity));
+        prep_candidate_cap = std::max(prep_candidate_cap, adaptive_cap);
+        prep_candidate_cap = std::min<std::size_t>(
+            prep_candidate_cap,
+            near_singular_xy_translation ? 20u : 16u);
     }
     if (skip_prep_library_fallback) {
         prep_budget_ms = 0.0;
@@ -3699,12 +4153,14 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
         }
 
         std::string approach_error;
-        const std::array<double, 5> retreat_candidates{{0.01, 0.02, 0.03, 0.05, 0.08}};
-        const std::array<IkTaskMode, 3> approach_modes{{
+        const std::array<double, 6> retreat_candidates{{0.01, 0.02, 0.03, 0.05, 0.08, 0.12}};
+        std::vector<IkTaskMode> approach_modes{
             IkTaskMode::Full6D,
             IkTaskMode::HoldOrientation,
-            IkTaskMode::PositionOnly,
-        }};
+        };
+        if (GetEnvBoolOrDefault("ROBOT_MOVEL_APPROACH_ALLOW_POSITION_ONLY", false)) {
+            approach_modes.push_back(IkTaskMode::PositionOnly);
+        }
 
         fallback_error = "approach_pose_fallback_failed";
         for (double retreat_m : retreat_candidates) {
@@ -3817,7 +4273,22 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
 
         TimeParameterizationResult time_result;
         std::string time_error;
-        if (!time_parameterizer_.Parameterize(time_req, &time_result, &time_error)) {
+        bool time_ok = time_parameterizer_.Parameterize(time_req, &time_result, &time_error);
+        if (!time_ok &&
+            time_req.cfg.backend == TimeParameterizationBackend::Ruckig &&
+            GetEnvBoolOrDefault("ROBOT_MOVEL_APPROACH_TIME_SEPTIC_RETRY_ENABLE", true)) {
+            TimeParameterizationRequest septic_req = time_req;
+            septic_req.cfg.backend = TimeParameterizationBackend::Septic;
+            std::string septic_time_error;
+            if (time_parameterizer_.Parameterize(septic_req, &time_result, &septic_time_error)) {
+                time_ok = true;
+                time_error.clear();
+            } else if (!septic_time_error.empty()) {
+                time_error = time_error.empty() ? septic_time_error
+                                                : (time_error + " | septic_retry: " + septic_time_error);
+            }
+        }
+        if (!time_ok) {
             const bool report_reason_usable =
                 !time_result.report.reason.empty() && time_result.report.reason != "ok";
             const std::string approach_time_error =
@@ -3914,7 +4385,7 @@ bool RobotControlSystem::PlanCartesianMotion(const QModel& q_start_model,
             fallback_error = "approach_" + traj_quality_error;
         }
     } else if (diag_log) {
-        std::cout << "[MoveLDiag][System] approach_fallback disabled by default\n"
+        std::cout << "[MoveLDiag][System] approach_fallback disabled by config\n"
                   << std::flush;
     }
 

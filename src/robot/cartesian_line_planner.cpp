@@ -1111,6 +1111,8 @@ bool CartesianLinePlanner::Plan(const CartesianLinePlanRequest& request,
     const bool strict_dense_line =
         effective_request.cfg.mode == CartesianLineTaskMode::PositionHardFinalPoseClosure &&
         GetEnvBoolOrDefault("SIMDIAG_CART_STRICT_DENSE_LINE", true);
+    // Keep early sparsification as explicit opt-in. Aggressive default sparsify can
+    // over-stretch short paths and produce overly slow time-laws in some postures.
     const bool enable_early_sparse =
         GetEnvBoolOrDefault("SIMDIAG_CART_ENABLE_EARLY_SPARSIFY", false);
     const bool aggressive_sparse =

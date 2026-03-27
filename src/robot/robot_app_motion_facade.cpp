@@ -520,6 +520,70 @@ RobotAppMotionFacade::RobotAppMotionFacade(RobotArmType type,
         Clamp(GetEnvDoubleOrDefault("ROBOT_POST_VAJ_RUN_DQ_DAMPING", post_vaj_run_dq_damping_), 0.70, 1.00);
     post_vaj_run_ddq_damping_ =
         Clamp(GetEnvDoubleOrDefault("ROBOT_POST_VAJ_RUN_DDQ_DAMPING", post_vaj_run_ddq_damping_), 0.60, 1.00);
+
+    global_motion_stabilizer_enable_ =
+        GetEnvBoolOrDefault("ROBOT_GLOBAL_MOTION_STABILIZER_ENABLE", global_motion_stabilizer_enable_);
+    global_micro_motion_drop_enable_ =
+        GetEnvBoolOrDefault("ROBOT_GLOBAL_MICRO_MOTION_DROP_ENABLE", global_micro_motion_drop_enable_);
+    global_stabilizer_max_knots_ =
+        std::clamp(GetEnvIntOrDefault("ROBOT_GLOBAL_STABILIZER_MAX_KNOTS", global_stabilizer_max_knots_), 2, 2000);
+    global_micro_motion_max_delta_rad_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_MICRO_MOTION_MAX_DELTA_RAD",
+                                    global_micro_motion_max_delta_rad_),
+              1e-6,
+              0.02);
+    global_micro_motion_max_time_s_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_MICRO_MOTION_MAX_TIME_S",
+                                    global_micro_motion_max_time_s_),
+              0.0,
+              2.0);
+    global_stabilizer_only_shorter_than_s_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_ONLY_SHORTER_THAN_S",
+                                    global_stabilizer_only_shorter_than_s_),
+              0.1,
+              30.0);
+    global_stabilizer_v_ratio_trigger_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_V_RATIO_TRIGGER",
+                                    global_stabilizer_v_ratio_trigger_),
+              0.5,
+              1.2);
+    global_stabilizer_a_ratio_trigger_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_A_RATIO_TRIGGER",
+                                    global_stabilizer_a_ratio_trigger_),
+              0.05,
+              1.2);
+    global_stabilizer_j_ratio_trigger_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_J_RATIO_TRIGGER",
+                                    global_stabilizer_j_ratio_trigger_),
+              0.05,
+              1.2);
+    global_stabilizer_v_ratio_target_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_V_RATIO_TARGET",
+                                    global_stabilizer_v_ratio_target_),
+              0.30,
+              global_stabilizer_v_ratio_trigger_);
+    global_stabilizer_a_ratio_target_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_A_RATIO_TARGET",
+                                    global_stabilizer_a_ratio_target_),
+              0.03,
+              global_stabilizer_a_ratio_trigger_);
+    global_stabilizer_j_ratio_target_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_J_RATIO_TARGET",
+                                    global_stabilizer_j_ratio_target_),
+              0.03,
+              global_stabilizer_j_ratio_trigger_);
+    global_stabilizer_max_stretch_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_MAX_STRETCH",
+                                    global_stabilizer_max_stretch_),
+              1.0,
+              8.0);
+    global_stabilizer_max_total_scale_ =
+        Clamp(GetEnvDoubleOrDefault("ROBOT_GLOBAL_STABILIZER_MAX_TOTAL_SCALE",
+                                    global_stabilizer_max_total_scale_),
+              1.1,
+              10.0);
+    global_stabilizer_log_ =
+        GetEnvBoolOrDefault("ROBOT_GLOBAL_STABILIZER_LOG", global_stabilizer_log_);
 }
 
 bool RobotAppMotionFacade::PoseFromVec(RotationRepresentationType rep,
@@ -1407,20 +1471,217 @@ bool RobotAppMotionFacade::PlanJointPathLocked(const JointPath& joint_path,
     return true;
 }
 
+bool RobotAppMotionFacade::ShouldDropMicroTrajectoryLocked(const TimeParameterizationResult& time_result,
+                                                           const std::string&,
+                                                           std::string* detail) const {
+    if (!global_micro_motion_drop_enable_) {
+        return false;
+    }
+    if (!time_result.ok || time_result.trajectory.points.size() < 2) {
+        return false;
+    }
+    if (!(time_result.trajectory.total_time_s >= 0.0) ||
+        !std::isfinite(time_result.trajectory.total_time_s) ||
+        time_result.trajectory.total_time_s > global_micro_motion_max_time_s_) {
+        return false;
+    }
+    const Eigen::VectorXd& q0 = time_result.trajectory.points.front().q_model.v;
+    const Eigen::VectorXd& q1 = time_result.trajectory.points.back().q_model.v;
+    if (q0.size() != q1.size() || q0.size() <= 0 || !q0.allFinite() || !q1.allFinite()) {
+        return false;
+    }
+    const double q_delta_inf = (q1 - q0).cwiseAbs().maxCoeff();
+    if (!(q_delta_inf <= global_micro_motion_max_delta_rad_ + 1e-12)) {
+        return false;
+    }
+    if (detail) {
+        *detail = "micro_motion_drop"
+                  " q_delta_inf=" + std::to_string(q_delta_inf) +
+                  " total_s=" + std::to_string(time_result.trajectory.total_time_s);
+    }
+    return true;
+}
+
+bool RobotAppMotionFacade::TryRetimedStabilizedTrajectoryLocked(const TimeParameterizationResult& in_time_result,
+                                                                const std::string& label,
+                                                                TimeParameterizationResult* out_time_result,
+                                                                std::string* detail) const {
+    if (out_time_result == nullptr) {
+        if (detail) *detail = "stabilizer output pointer is null";
+        return false;
+    }
+    if (!global_motion_stabilizer_enable_) {
+        return false;
+    }
+    if (!in_time_result.ok || in_time_result.trajectory.points.size() < 2) {
+        return false;
+    }
+    if (!std::isfinite(in_time_result.trajectory.total_time_s) ||
+        in_time_result.trajectory.total_time_s <= 0.0 ||
+        in_time_result.trajectory.total_time_s > global_stabilizer_only_shorter_than_s_) {
+        return false;
+    }
+    if (static_cast<int>(in_time_result.trajectory.points.size()) > global_stabilizer_max_knots_) {
+        if (detail) {
+            *detail = "stabilizer skip: too many knots=" +
+                      std::to_string(in_time_result.trajectory.points.size());
+        }
+        return false;
+    }
+
+    const double v_ratio =
+        std::isfinite(in_time_result.report.max_v_ratio) ? in_time_result.report.max_v_ratio : 0.0;
+    const double a_ratio =
+        std::isfinite(in_time_result.report.max_a_ratio) ? in_time_result.report.max_a_ratio : 0.0;
+    const double j_ratio =
+        std::isfinite(in_time_result.report.max_j_ratio) ? in_time_result.report.max_j_ratio : 0.0;
+
+    const bool over_trigger =
+        (v_ratio > global_stabilizer_v_ratio_trigger_ + 1e-9) ||
+        (a_ratio > global_stabilizer_a_ratio_trigger_ + 1e-9) ||
+        (j_ratio > global_stabilizer_j_ratio_trigger_ + 1e-9);
+    if (!over_trigger) {
+        return false;
+    }
+
+    double stretch = 1.0;
+    if (global_stabilizer_v_ratio_target_ > 1e-9) {
+        stretch = std::max(stretch, v_ratio / global_stabilizer_v_ratio_target_);
+    }
+    if (global_stabilizer_a_ratio_target_ > 1e-9) {
+        stretch = std::max(stretch, std::sqrt(a_ratio / global_stabilizer_a_ratio_target_));
+    }
+    if (global_stabilizer_j_ratio_target_ > 1e-9) {
+        stretch = std::max(stretch, std::cbrt(j_ratio / global_stabilizer_j_ratio_target_));
+    }
+    stretch = Clamp(stretch, 1.0, global_stabilizer_max_stretch_);
+    if (!(stretch > 1.01)) {
+        return false;
+    }
+
+    TimeParameterizationRequest req;
+    req.joint_path.q_knots.reserve(in_time_result.trajectory.points.size());
+    req.preferred_segment_durations_s.reserve(in_time_result.trajectory.points.size() - 1);
+    req.cfg = MakeMultiKnotJointSmoothTimeConfig(cfg_.time_cfg, in_time_result.trajectory.points.size());
+    req.cfg.backend = in_time_result.trajectory.backend;
+    req.cfg.allow_backend_recovery = true;
+    if (req.cfg.backend == TimeParameterizationBackend::Ruckig &&
+        in_time_result.trajectory.points.size() > 2) {
+        req.cfg.ruckig_enable_knot_velocity = true;
+    }
+
+    req.joint_path.q_knots.push_back(in_time_result.trajectory.points.front().q_model);
+    double prev_t = in_time_result.trajectory.points.front().time_from_start_s;
+    for (std::size_t i = 1; i < in_time_result.trajectory.points.size(); ++i) {
+        const auto& pt = in_time_result.trajectory.points[i];
+        req.joint_path.q_knots.push_back(pt.q_model);
+        const double dt_seg = pt.time_from_start_s - prev_t;
+        if (!(dt_seg > 0.0) || !std::isfinite(dt_seg)) {
+            if (detail) *detail = "stabilizer invalid source timing";
+            return false;
+        }
+        req.preferred_segment_durations_s.push_back(std::max(1e-4, dt_seg * stretch));
+        prev_t = pt.time_from_start_s;
+    }
+
+    TimeParameterizationResult retimed;
+    std::string retime_error;
+    if (!system_.time_parameterizer().Parameterize(req, &retimed, &retime_error) ||
+        !retimed.ok || retimed.trajectory.points.empty()) {
+        if (detail) {
+            *detail = "stabilizer retime failed: " + retime_error;
+        }
+        return false;
+    }
+
+    const double max_total_s =
+        std::max(1e-3, global_stabilizer_max_total_scale_ * in_time_result.trajectory.total_time_s);
+    if (!(retimed.trajectory.total_time_s <= max_total_s + 1e-9)) {
+        if (detail) {
+            *detail = "stabilizer reject: stretched too long total_s=" +
+                      std::to_string(retimed.trajectory.total_time_s) +
+                      " limit_s=" + std::to_string(max_total_s);
+        }
+        return false;
+    }
+
+    const double v_new = std::isfinite(retimed.report.max_v_ratio) ? retimed.report.max_v_ratio : v_ratio;
+    const double a_new = std::isfinite(retimed.report.max_a_ratio) ? retimed.report.max_a_ratio : a_ratio;
+    const double j_new = std::isfinite(retimed.report.max_j_ratio) ? retimed.report.max_j_ratio : j_ratio;
+    const bool improved = (v_new <= v_ratio + 1e-9) &&
+                          (a_new <= a_ratio + 1e-9) &&
+                          (j_new <= j_ratio + 1e-9);
+    if (!improved) {
+        if (detail) {
+            *detail = "stabilizer reject: quality not improved"
+                      " old(v,a,j)=(" + std::to_string(v_ratio) + "," +
+                      std::to_string(a_ratio) + "," + std::to_string(j_ratio) + ")" +
+                      " new(v,a,j)=(" + std::to_string(v_new) + "," +
+                      std::to_string(a_new) + "," + std::to_string(j_new) + ")";
+        }
+        return false;
+    }
+
+    *out_time_result = std::move(retimed);
+    if (detail) {
+        *detail = "stabilizer applied"
+                  " label=" + label +
+                  " stretch=" + std::to_string(stretch) +
+                  " old(v,a,j)=(" + std::to_string(v_ratio) + "," +
+                  std::to_string(a_ratio) + "," + std::to_string(j_ratio) + ")" +
+                  " new(v,a,j)=(" +
+                  std::to_string(out_time_result->report.max_v_ratio) + "," +
+                  std::to_string(out_time_result->report.max_a_ratio) + "," +
+                  std::to_string(out_time_result->report.max_j_ratio) + ")" +
+                  " total_s=" + std::to_string(in_time_result.trajectory.total_time_s) +
+                  "->" + std::to_string(out_time_result->trajectory.total_time_s);
+    }
+    return true;
+}
+
 bool RobotAppMotionFacade::EnqueueTimedResultLocked(const TimeParameterizationResult& time_result,
                                                     const std::string& label,
                                                     PlanReport* rep,
                                                     std::string* error) {
+    if (ShouldDropMicroTrajectoryLocked(time_result, label, error)) {
+        if (global_stabilizer_log_) {
+            std::cout << "[planner:global] " << (error ? *error : std::string("micro_motion_drop"))
+                      << " label=" << label << "\n";
+        }
+        if (rep) {
+            rep->ok = true;
+            rep->reason = "dropped_micro_motion";
+            rep->time_backend = TimeBackendName(time_result.trajectory.backend);
+            rep->max_v_ratio = time_result.report.max_v_ratio;
+            rep->max_a_ratio = time_result.report.max_a_ratio;
+            rep->max_j_ratio = time_result.report.max_j_ratio;
+            rep->N = time_result.report.num_output_points;
+            rep->T_total = time_result.report.total_time_s;
+            rep->dt = (time_result.trajectory.points.size() >= 2)
+                          ? (time_result.trajectory.points[1].time_from_start_s -
+                             time_result.trajectory.points[0].time_from_start_s)
+                          : 0.0;
+        }
+        return true;
+    }
+
+    TimeParameterizationResult enqueue_time_result = time_result;
+    std::string stabilize_detail;
+    if (TryRetimedStabilizedTrajectoryLocked(time_result, label, &enqueue_time_result, &stabilize_detail) &&
+        global_stabilizer_log_) {
+        std::cout << "[planner:global] " << stabilize_detail << "\n";
+    }
+
     MotionQueueEnqueueResult enqueue_result;
-    if (!system_.runtime().EnqueueTimeResult(time_result, label, &enqueue_result, error)) {
+    if (!system_.runtime().EnqueueTimeResult(enqueue_time_result, label, &enqueue_result, error)) {
         if (rep) {
             rep->ok = false;
             rep->reason = enqueue_result.reason.empty() ? (error ? *error : std::string("enqueue failed")) : enqueue_result.reason;
         }
         return false;
     }
-    if (!time_result.trajectory.points.empty()) {
-        last_planned_hw_ = system_.mapper().ModelToHw(time_result.trajectory.points.back().q_model).v;
+    if (!enqueue_time_result.trajectory.points.empty()) {
+        last_planned_hw_ = system_.mapper().ModelToHw(enqueue_time_result.trajectory.points.back().q_model).v;
         last_dq_plan_hw_ = Eigen::VectorXd::Zero(kDof);
     }
     return true;

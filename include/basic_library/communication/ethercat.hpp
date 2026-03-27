@@ -63,6 +63,46 @@ public:
     };
     bool Get_Axis_Diag(std::array<AxisDiag, AXES>& out) const;
 
+    enum class CommFaultCause : int
+    {
+        none = 0,
+        hardware = 1,
+        program = 2,
+        mixed = 3,
+        unknown = 4
+    };
+    enum : uint32_t
+    {
+        kCommDiagFlagWcDrop = 1u << 0,
+        kCommDiagFlagPdoNotReady = 1u << 1,
+        kCommDiagFlagDs402Fault = 1u << 2,
+        kCommDiagFlagDriveErrorCode = 1u << 3,
+        kCommDiagFlagFollowingErrorLarge = 1u << 4,
+        kCommDiagFlagRtLagSpike = 1u << 5,
+        kCommDiagFlagOpNotEnabledLong = 1u << 6
+    };
+    struct CommFaultDiagnosis
+    {
+        bool comm_fault_active{false};
+        bool drive_fault_active{false};
+        int fault_axis{-1};
+        uint16_t status_word{0};
+        uint16_t error_code{0};
+        int32_t following_error{0};
+        uint32_t wc_bad_consec{0};
+        uint32_t op_not_enabled_consec{0};
+        int64_t rt_cycle_lag_ns{0};
+        int64_t rt_cycle_lag_max_ns{0};
+        uint64_t rt_overrun_total{0};
+        CommFaultCause cause{CommFaultCause::none};
+        uint32_t hw_score{0};
+        uint32_t sw_score{0};
+        uint32_t cause_flags{0};
+        uint64_t update_seq{0};
+    };
+    bool Get_Comm_Fault_Diagnosis(CommFaultDiagnosis& out) const;
+    static const char* CommFaultCauseToString(CommFaultCause cause);
+
 // ===== 旧接口：轨迹矩阵（rad） =====
     void Start_Move(Eigen::MatrixXd target_theta);
 
@@ -190,11 +230,25 @@ private:
     std::atomic<bool> pdo_ready_latched_{false};
     std::atomic<uint32_t> op_enabled_stable_cycles_{0};
     std::atomic<uint32_t> op_not_enabled_consec_{0};
+    std::atomic<uint64_t> rt_cycle_overrun_total_{0};
+    std::atomic<int64_t> rt_cycle_lag_ns_{0};
+    std::atomic<int64_t> rt_cycle_lag_max_ns_{0};
 
     // fault
     std::atomic<bool> fault_active_{false};
-
     std::atomic<int>  last_fault_axis_{-1};
+    // comm fault diagnosis shadow (RT thread updates, non-RT reads)
+    std::atomic<uint64_t> comm_diag_seq_{0};
+    std::atomic<bool> comm_diag_active_{false};
+    std::atomic<bool> comm_diag_drive_fault_{false};
+    std::atomic<int> comm_diag_fault_axis_{-1};
+    std::atomic<uint16_t> comm_diag_status_word_{0};
+    std::atomic<uint16_t> comm_diag_error_code_{0};
+    std::atomic<int32_t> comm_diag_following_error_{0};
+    std::atomic<int> comm_diag_cause_{(int)CommFaultCause::none};
+    std::atomic<uint32_t> comm_diag_hw_score_{0};
+    std::atomic<uint32_t> comm_diag_sw_score_{0};
+    std::atomic<uint32_t> comm_diag_flags_{0};
     // streaming (seqlock)
     std::atomic<bool>     rt_stream_enabled_{false};
     std::atomic<bool>     stream_has_target_{false};

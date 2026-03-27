@@ -2,8 +2,10 @@
 #include "luminwave_d3c_rgbd.hpp"
 
 #include <array>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 
 cv::Rect LuminWaveD3CRGBD::ClampRect(const cv::Rect& r, int w, int h)
 {
@@ -17,6 +19,20 @@ cv::Rect LuminWaveD3CRGBD::ClampRect(const cv::Rect& r, int w, int h)
 
 LuminWaveD3CRGBD::LuminWaveD3CRGBD()
 {
+    if (const char* order_env = std::getenv("LW_RGB_FRAME_ORDER"); order_env && order_env[0] != '\0')
+    {
+        std::string order(order_env);
+        std::transform(order.begin(), order.end(), order.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (order == "BGR")
+            frame_order_is_rgb_ = false;
+        else
+            frame_order_is_rgb_ = true;
+    }
+    std::cout << "[LuminWave] frame_order="
+              << (frame_order_is_rgb_ ? "RGB (default)" : "BGR (converted to RGB)")
+              << " env=LW_RGB_FRAME_ORDER" << std::endl;
+
     LWReturnCode ret_code = LWInitializeResources();
     if (ret_code != LW_RETURN_OK)
     {
@@ -121,6 +137,14 @@ LuminWaveD3CRGBD::LuminWaveD3CRGBD()
     }
     rgb_intr_raw_ = rgbp;
     have_rgb_intr_ = true;
+    std::cout << "[LuminWave] intr_raw fx=" << rgb_intr_raw_.fx
+              << " fy=" << rgb_intr_raw_.fy
+              << " cx=" << rgb_intr_raw_.cx
+              << " cy=" << rgb_intr_raw_.cy
+              << " dist(k1,k2,p1,p2,k3)=("
+              << rgb_intr_raw_.k1 << "," << rgb_intr_raw_.k2 << ","
+              << rgb_intr_raw_.p1 << "," << rgb_intr_raw_.p2 << ","
+              << rgb_intr_raw_.k3 << ")" << std::endl;
 
     ret_code = LWStartStream(handle_list);
     if (ret_code != LW_RETURN_OK)
@@ -187,9 +211,20 @@ void LuminWaveD3CRGBD::EnsureMaps(int width, int height)
     maps_ready_ = true;
 
     out_intr_.fx = fx; out_intr_.fy = fy; out_intr_.cx = cx; out_intr_.cy = cy;
-    out_intr_.k1 = k1; out_intr_.k2 = k2; out_intr_.p1 = p1; out_intr_.p2 = p2; out_intr_.k3 = k3;
+    // Get_Image outputs undistorted RGB; expose distortion as zero in output intrinsics.
+    // This avoids double-compensating distortion in downstream solvePnP/Charuco calls.
+    out_intr_.k1 = 0.0; out_intr_.k2 = 0.0; out_intr_.p1 = 0.0; out_intr_.p2 = 0.0; out_intr_.k3 = 0.0;
     out_intr_.width = width; out_intr_.height = height;
     out_intr_.valid = true;
+    std::cout << "[LuminWave] intr_out fx=" << out_intr_.fx
+              << " fy=" << out_intr_.fy
+              << " cx=" << out_intr_.cx
+              << " cy=" << out_intr_.cy
+              << " dist(k1,k2,p1,p2,k3)=("
+              << out_intr_.k1 << "," << out_intr_.k2 << ","
+              << out_intr_.p1 << "," << out_intr_.p2 << ","
+              << out_intr_.k3 << ")"
+              << " frame=" << width << "x" << height << std::endl;
 }
 
 void LuminWaveD3CRGBD::Get_Image(cv::Mat &rgb_image_out, cv::Mat &depth_image_out)
@@ -223,6 +258,16 @@ void LuminWaveD3CRGBD::Get_Image(cv::Mat &rgb_image_out, cv::Mat &depth_image_ou
     }
 
     cv::Mat rgb_raw(rgb.height, rgb.width, CV_8UC3, (LWRGB888Pixel*)rgb.pFrameData);
+    cv::Mat rgb_src;
+    if (frame_order_is_rgb_)
+    {
+        rgb_src = rgb_raw;
+    }
+    else
+    {
+        // Normalize to internal RGB convention used by main/handeye pipeline.
+        cv::cvtColor(rgb_raw, rgb_src, cv::COLOR_BGR2RGB);
+    }
     cv::Mat depth_raw(depth.height, depth.width, CV_16UC1, (unsigned short*)depth.pFrameData);
 
     EnsureMaps(rgb_raw.cols, rgb_raw.rows);
@@ -231,12 +276,12 @@ void LuminWaveD3CRGBD::Get_Image(cv::Mat &rgb_image_out, cv::Mat &depth_image_ou
     if (maps_ready_)
     {
         // RGB用线性插值；深度必须最近邻（避免插值引入系统偏差）
-        cv::remap(rgb_raw,   rgb_ud,   map1_, map2_, cv::INTER_LINEAR);
+        cv::remap(rgb_src,   rgb_ud,   map1_, map2_, cv::INTER_LINEAR);
         cv::remap(depth_raw, depth_ud, map1_, map2_, cv::INTER_NEAREST);
     }
     else
     {
-        rgb_ud = rgb_raw;
+        rgb_ud = rgb_src;
         depth_ud = depth_raw;
     }
 

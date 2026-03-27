@@ -239,6 +239,13 @@ private:
                              const TimeParameterizerConfig* cfg_override,
                              const std::vector<double>* preferred_segment_durations_s,
                              std::string* error) const;
+    bool ShouldDropMicroTrajectoryLocked(const TimeParameterizationResult& time_result,
+                                         const std::string& label,
+                                         std::string* detail) const;
+    bool TryRetimedStabilizedTrajectoryLocked(const TimeParameterizationResult& in_time_result,
+                                              const std::string& label,
+                                              TimeParameterizationResult* out_time_result,
+                                              std::string* detail) const;
     void ResetPostVAJLimiterLocked(const Eigen::VectorXd& q_hw);
     bool ApplyPostVAJLimiterLocked(const MotionExecutorOutput& out,
                                    double dt_s,
@@ -291,6 +298,22 @@ private:
     double post_vaj_run_blend_span_scale_{4.0};
     double post_vaj_run_dq_damping_{0.96};
     double post_vaj_run_ddq_damping_{0.92};
+
+    bool global_motion_stabilizer_enable_{true};
+    bool global_micro_motion_drop_enable_{true};
+    int global_stabilizer_max_knots_{220};
+    double global_micro_motion_max_delta_rad_{2e-4};
+    double global_micro_motion_max_time_s_{0.12};
+    double global_stabilizer_only_shorter_than_s_{3.0};
+    double global_stabilizer_v_ratio_trigger_{0.96};
+    double global_stabilizer_a_ratio_trigger_{0.24};
+    double global_stabilizer_j_ratio_trigger_{0.24};
+    double global_stabilizer_v_ratio_target_{0.88};
+    double global_stabilizer_a_ratio_target_{0.16};
+    double global_stabilizer_j_ratio_target_{0.14};
+    double global_stabilizer_max_stretch_{2.4};
+    double global_stabilizer_max_total_scale_{2.8};
+    bool global_stabilizer_log_{true};
 
     std::atomic<long long> fb_pending_us_{0};
     std::atomic<long long> last_lock_wait_us_{0};

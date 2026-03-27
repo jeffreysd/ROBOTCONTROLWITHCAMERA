@@ -734,17 +734,18 @@ CartesianLinePlannerConfig MakeRobustLineRecoveryConfig(const CartesianLinePlann
     cfg.interpolation.max_step_rot_rad = std::max(cfg.interpolation.max_step_rot_rad, 0.04);
     cfg.interpolation.min_segments = std::max(cfg.interpolation.min_segments, 2);
     cfg.enable_recursive_subdivision = true;
-    cfg.max_subdivide_depth = std::max(cfg.max_subdivide_depth, 6);
-    cfg.max_seed_candidates = std::max(cfg.max_seed_candidates, 14);
-    cfg.seed_perturbation_rad = std::max(cfg.seed_perturbation_rad, 0.14);
-    cfg.max_planning_time_ms = std::max(cfg.max_planning_time_ms, 1800.0);
+    cfg.max_subdivide_depth = std::max(cfg.max_subdivide_depth, 8);
+    cfg.max_seed_candidates = std::max(cfg.max_seed_candidates, 24);
+    cfg.seed_perturbation_rad = std::max(cfg.seed_perturbation_rad, 0.18);
+    cfg.max_planning_time_ms = std::max(cfg.max_planning_time_ms, 2600.0);
     if (std::isfinite(remaining_budget_ms) && remaining_budget_ms > 0.0) {
         cfg.max_planning_time_ms = std::min(cfg.max_planning_time_ms,
                                             std::max(150.0, remaining_budget_ms));
     }
-    cfg.ik.max_iters = std::max(cfg.ik.max_iters, 420);
-    cfg.ik.max_line_search_steps = std::max(cfg.ik.max_line_search_steps, 10);
-    cfg.ik.max_step_norm = std::min(cfg.ik.max_step_norm, 0.16);
+    cfg.ik.max_iters = std::max(cfg.ik.max_iters, 560);
+    cfg.ik.max_line_search_steps = std::max(cfg.ik.max_line_search_steps, 14);
+    cfg.ik.max_step_norm = std::min(cfg.ik.max_step_norm, 0.12);
+    cfg.ik.gain = std::min(cfg.ik.gain, 0.30);
     cfg.ik.lambda_min = std::max(cfg.ik.lambda_min, 1e-5);
     cfg.ik.lambda_max = std::max(cfg.ik.lambda_max, 0.20);
     cfg.ik.allow_soft_success = true;
@@ -1969,7 +1970,10 @@ bool CartesianMotionPlanner::TryPlanViaPreconditionWaypoint(const CartesianMotio
     line_req.q_start_model = QModel(request.q_ref_model);
     line_req.q_ref_model = request.q_ref_model;
     line_req.target_tcp = request.target_tcp;
-    line_req.cfg = request.line_cfg;
+    line_req.cfg = MakeRobustLineRecoveryConfig(request.line_cfg, max_planning_time_ms);
+    if (line_req.cfg.mode == CartesianLineTaskMode::Rigid6D) {
+        line_req.cfg.mode = CartesianLineTaskMode::PositionHardFinalPoseClosure;
+    }
     if (max_planning_time_ms > 1e-6 && std::isfinite(max_planning_time_ms)) {
         line_req.cfg.max_planning_time_ms =
             std::max(80.0, std::min(line_req.cfg.max_planning_time_ms, max_planning_time_ms));
@@ -2011,9 +2015,15 @@ bool CartesianMotionPlanner::Plan(const CartesianMotionPlanRequest& request,
         const double solve_budget_floor_s =
             std::max(0.20, std::min(5.0,
                                     GetEnvDoubleOrDefault("SIMDIAG_CART_SOLVE_BUDGET_FLOOR_S", 0.35)));
+        const double solve_budget_ceil_s =
+            std::max(0.50, std::min(30.0,
+                                    GetEnvDoubleOrDefault("SIMDIAG_CART_SOLVE_BUDGET_CEIL_S", 8.0)));
         const double capped_budget_s =
             std::max(solve_budget_floor_s, request_budget_s * solve_overhead_scale);
-        solve_budget_s = std::min(solve_budget_s, capped_budget_s);
+        // Keep the default global budget as baseline, but allow expansion for
+        // larger MoveL requests so fixed 3s caps do not prematurely timeout.
+        solve_budget_s = std::min(solve_budget_ceil_s,
+                                  std::max(solve_budget_s, capped_budget_s));
     }
     if (diag_log) {
         std::cout << "[MoveLDiag] planner.begin q_start=" << request.q_start_model.v.transpose()
@@ -2126,6 +2136,52 @@ bool CartesianMotionPlanner::Plan(const CartesianMotionPlanRequest& request,
                     if (diag_log) {
                         std::cout << "[MoveLDiag] planner.line.partial_escape_retry.fail reason="
                                   << partial_escape_retry_error << "\n" << std::flush;
+                    }
+                }
+            }
+        }
+        // Last-resort global retry:
+        // If line search still fails, relax to position-hard final closure.
+        // This avoids fixed-timeout failures on short tool-relative translations
+        // near singular regions while keeping final closure behavior explicit.
+        if (!recovered &&
+            line_req.cfg.mode != CartesianLineTaskMode::PositionHardFinalPoseClosure &&
+            !IsSolveBudgetExceeded(t_total_begin, solve_budget_s)) {
+            const double pos_hard_retry_budget_ms =
+                RemainingSolveBudgetMs(t_total_begin, solve_budget_s) * 0.70;
+            if (pos_hard_retry_budget_ms >= 180.0) {
+                CartesianLinePlanRequest pos_hard_retry_req = line_req;
+                pos_hard_retry_req.cfg =
+                    MakeRobustLineRecoveryConfig(line_req.cfg, pos_hard_retry_budget_ms);
+                pos_hard_retry_req.cfg.mode = CartesianLineTaskMode::PositionHardFinalPoseClosure;
+                pos_hard_retry_req.cfg.path_pos_tolerance_m =
+                    std::max(pos_hard_retry_req.cfg.path_pos_tolerance_m, 2.0e-3);
+                pos_hard_retry_req.cfg.path_rot_tolerance_rad =
+                    std::max(pos_hard_retry_req.cfg.path_rot_tolerance_rad, 2.0e-2);
+                CartesianLinePlanResult pos_hard_retry_result;
+                std::string pos_hard_retry_error;
+                if (line_planner_.Plan(pos_hard_retry_req,
+                                       &pos_hard_retry_result,
+                                       &pos_hard_retry_error)) {
+                    recovered = true;
+                    out->reason = "ok_via_position_hard_retry";
+                    out->line_result = pos_hard_retry_result;
+                    line_error.clear();
+                    out->combined_joint_path = line_used_escape_start
+                                                   ? ConcatenateJointPaths(out->escape_result.escape_joint_path,
+                                                                           out->line_result.joint_path)
+                                                   : out->line_result.joint_path;
+                    if (diag_log) {
+                        std::cout << "[MoveLDiag] planner.line.position_hard_retry.ok knots="
+                                  << out->line_result.joint_path.q_knots.size()
+                                  << " mode=PositionHardFinalPoseClosure"
+                                  << "\n" << std::flush;
+                    }
+                } else if (!pos_hard_retry_error.empty()) {
+                    line_error = pos_hard_retry_error;
+                    if (diag_log) {
+                        std::cout << "[MoveLDiag] planner.line.position_hard_retry.fail reason="
+                                  << pos_hard_retry_error << "\n" << std::flush;
                     }
                 }
             }

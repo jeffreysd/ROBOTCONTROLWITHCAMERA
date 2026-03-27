@@ -5,8 +5,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace robot {
 namespace {
@@ -29,6 +32,26 @@ Eigen::VectorXd ClampNorm(const Eigen::VectorXd& v, double max_norm) {
 bool AnyFiniteJointLimits(const JointLimits& limits) {
     return limits.q_min.size() == limits.q_max.size() && limits.q_min.size() > 0;
 }
+
+bool GetEnvBoolOrDefault(const char* key, bool default_value) {
+    const char* value = std::getenv(key);
+    if (value == nullptr || *value == '\0') {
+        return default_value;
+    }
+    if (!std::strcmp(value, "1") || !std::strcmp(value, "true") ||
+        !std::strcmp(value, "TRUE") || !std::strcmp(value, "yes") ||
+        !std::strcmp(value, "YES")) {
+        return true;
+    }
+    if (!std::strcmp(value, "0") || !std::strcmp(value, "false") ||
+        !std::strcmp(value, "FALSE") || !std::strcmp(value, "no") ||
+        !std::strcmp(value, "NO")) {
+        return false;
+    }
+    return default_value;
+}
+
+thread_local int g_ik_seed_retry_depth = 0;
 
 }
 
@@ -518,6 +541,74 @@ bool InverseKinematicsSolver::Solve(const IkRequest& request,
 
     double best_cost = std::numeric_limits<double>::infinity();
 
+    auto try_boundary_seed_retry = [&](const std::string& failure_reason) -> bool {
+        if (g_ik_seed_retry_depth > 0) {
+            return false;
+        }
+        if (!GetEnvBoolOrDefault("ROBOT_IK_SEED_RETRY_ENABLE", true)) {
+            return false;
+        }
+        if (request.mode == IkTaskMode::PositionOnly) {
+            return false;
+        }
+        if (!std::isfinite(out->best_metrics.pos_err_m) || !std::isfinite(out->best_metrics.rot_err_rad)) {
+            return false;
+        }
+
+        const double eps_pos = std::max(1e-9, request.cfg.eps_pos);
+        const double eps_rot = std::max(1e-9, request.cfg.eps_rot);
+        const double pos_ratio = out->best_metrics.pos_err_m / eps_pos;
+        const double rot_ratio = out->best_metrics.rot_err_rad / eps_rot;
+        // Retry only for near-boundary failures to avoid wasting time on
+        // clearly infeasible targets.
+        if (!(pos_ratio <= 1.8 && rot_ratio <= 2.6)) {
+            return false;
+        }
+
+        std::vector<Eigen::VectorXd> retry_seeds;
+        retry_seeds.reserve(3);
+        retry_seeds.push_back(out->q_best_model.v);
+        if (q_ref.size() == mapper_.dof() && q_ref.allFinite()) {
+            retry_seeds.push_back(mapper_.ClampToJointLimits(0.5 * (out->q_best_model.v + q_ref)));
+            retry_seeds.push_back(q_ref);
+        }
+
+        for (std::size_t i = 0; i < retry_seeds.size(); ++i) {
+            const Eigen::VectorXd& seed = retry_seeds[i];
+            if (seed.size() != mapper_.dof() || !seed.allFinite()) {
+                continue;
+            }
+
+            IkRequest retry_request = request;
+            retry_request.q_seed_model = QModel(mapper_.ClampToJointLimits(seed));
+            retry_request.q_ref_model = q_ref;
+            retry_request.cfg.max_iters =
+                std::max(request.cfg.max_iters, request.cfg.max_iters + std::max(40, request.cfg.max_iters / 2));
+            retry_request.cfg.enable_numeric_fallback = true;
+            retry_request.cfg.max_line_search_steps =
+                std::max(retry_request.cfg.max_line_search_steps, request.cfg.max_line_search_steps + 2);
+
+            IkResult retry_out;
+            std::string retry_error;
+            ++g_ik_seed_retry_depth;
+            const bool retry_ok = Solve(retry_request, &retry_out, &retry_error);
+            --g_ik_seed_retry_depth;
+            if (retry_ok) {
+                *out = retry_out;
+                if (out->reason.empty() || out->reason == "ok") {
+                    out->reason = "seed_retry_ok";
+                } else {
+                    out->reason = "seed_retry_" + out->reason;
+                }
+                return true;
+            }
+        }
+        if (error && error->empty()) {
+            *error = failure_reason;
+        }
+        return false;
+    };
+
     auto update_best = [&](const Eigen::VectorXd& q_candidate,
                            const DifferentialKinematicsState& state,
                            const JacobianConditionMetrics& condition,
@@ -758,6 +849,9 @@ bool InverseKinematicsSolver::Solve(const IkRequest& request,
                 try_numeric_fallback(out->q_best_model.v, last_step_error)) {
                 return true;
             }
+            if (try_boundary_seed_retry(last_step_error)) {
+                return true;
+            }
             return finalize_failure(IkFailCode::StepRejected, last_step_error);
         }
 
@@ -832,6 +926,9 @@ bool InverseKinematicsSolver::Solve(const IkRequest& request,
                              tail_eval_error));
     if (request.cfg.enable_numeric_fallback &&
         try_numeric_fallback(out->q_best_model.v, final_reason)) {
+        return true;
+    }
+    if (try_boundary_seed_retry(final_reason)) {
         return true;
     }
     return finalize_failure(IkFailCode::NotConverged, final_reason);

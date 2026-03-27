@@ -316,6 +316,7 @@
           <option value="remove_guard">拆保护盖</option>
           <option value="install_coupler">装耦合器</option>
           <option value="remove_coupler">拆耦合器</option>
+          <option value="vision_above_case10010">识别目标上方点(case10010)</option>
           <option value="movel_case300">MoveL联机测试</option>
           <option value="camera_calib_case400">相机手眼标定</option>
         </select>
@@ -325,8 +326,7 @@
         <label>指令格式</label>
         <div class="radioGroup">
           <label class="radioItem"><input type="radio" name="cmdFmt" value="joint" checked onchange="onCmdFmtChange()"> 关节角（rad）</label>
-          <label class="radioItem"><input type="radio" name="cmdFmt" value="base" onchange="onCmdFmtChange()"> BASE增量（XYZ:m，R*:rad）</label>
-          <label class="radioItem"><input type="radio" name="cmdFmt" value="tool" onchange="onCmdFmtChange()"> TOOL坐标（pos:m，rot:rad）</label>
+          <label class="radioItem"><input type="radio" name="cmdFmt" value="tool" onchange="onCmdFmtChange()"> TOOL增量（XYZ:m，R*:rad）</label>
         </div>
       </div>
     </div>
@@ -370,7 +370,7 @@
       <div class="jogItem"><div class="jogItemTitle">J6 点动</div><div class="jogBtns"><button type="button" class="jogBtn" data-joint="5" data-dir="-1">J6-</button><button type="button" class="jogBtn" data-joint="5" data-dir="1">J6+</button></div></div>
     </div>
 
-    <h3>坐标输入（BASE增量：X/Y/Z单位m，RX/RY/RZ单位rad）</h3>
+    <h3>坐标输入（TOOL增量：X/Y/Z单位m，RX/RY/RZ单位rad）</h3>
     <div class="six" id="poseGrid">
       <div class="field"><label>X (m)</label><input id="x" type="text" value="0"/></div>
       <div class="field"><label>Y (m)</label><input id="y" type="text" value="0"/></div>
@@ -380,8 +380,8 @@
       <div class="field"><label>RZ (rad)</label><input id="rz" type="text" value="0"/></div>
     </div>
     <div class="row">
-      <button type="button" id="btnBaseStepRun" onclick="apiRunBaseIncrement()">BASE增量执行（case102）</button>
-      <span class="hint">BASE增量执行为一次位移（m/rad）。</span>
+      <button type="button" id="btnToolStepRun" onclick="apiRunToolIncrement()">TOOL增量执行（case103）</button>
+      <span class="hint">在当前 TCP 局部坐标系下执行一次 TOOL 增量（m/rad）。</span>
     </div>
 
     <div class="btnRow">
@@ -399,9 +399,11 @@
         <div id="logBox"></div>
       </div>
       <div class="miniPanel">
-        <h3>机器人关节角（rad）</h3>
-        <div id="qBox" class="dataBox">J1-3(rad): ...
-J4-6(rad): ...</div>
+        <h3>机器人关节角（模型角，rad）</h3>
+        <div id="qBox" class="dataBox">J1-3(model rad): ...
+J4-6(model rad): ...
+J1-3(hw rad): ...
+J4-6(hw rad): ...</div>
       </div>
       <div class="miniPanel">
         <h3>机器人坐标（TCP，pos:m / rot:rad）</h3>
@@ -431,7 +433,7 @@ rot(rad): ...</div>
 
       <div class="rightMain">
         <div>
-          <h3 style="margin-top:0;">识别坐标结果（目标相对TCP，pos:m / rot:rad）</h3>
+          <h3 style="margin-top:0;">识别坐标结果（对象在TOOL坐标系下，pos:m / rot:rad）</h3>
           <div id="camPoseBox" class="camPoseBox">pos(m): ...
 rot(rad): ...</div>
         </div>
@@ -456,6 +458,7 @@ rot(rad): ...</div>
     stop: `${API_BASE}/api/stop`,
     hmiStop: `${API_BASE}/api/hmi_stop`,
     hmiBase: `${API_BASE}/api/hmi_base`,
+    hmiTool: `${API_BASE}/api/hmi_tool`,
     hmiHandeye: `${API_BASE}/api/hmi_handeye`,
     uiMode: `${API_BASE}/api/uimode`,
     movej: `${API_BASE}/api/movej`,
@@ -476,6 +479,7 @@ rot(rad): ...</div>
 
   // Map HMI business-mode selections onto the existing PLC/main.cpp case table.
   const PLC_CASE_MAP = {
+    auto_mode: 10010,
     pick_guard: 20001,
     place_guard: 20003,
     install_guard: 20009,
@@ -484,12 +488,14 @@ rot(rad): ...</div>
     place_coupler: 30007,
     install_coupler: 30009,
     remove_coupler: 30001,
+    vision_above_case10010: 10010,
     movel_case300: 300,
     camera_calib_case400: 400
   };
 
   // 日志：只保留最近 N 行
   const LOG_MAX_LINES = 200;
+  const JOINT_INPUT_IDS = ["j1","j2","j3","j4","j5","j6"];
   const logLines = [];
   let jointInputsPrimed = false;
   let latestState = null;
@@ -521,8 +527,8 @@ rot(rad): ...</div>
     if (btnRun) btnRun.disabled = !!disabledRun;
     const btnVisualCalib = document.getElementById("btnVisualCalib");
     if (btnVisualCalib) btnVisualCalib.disabled = !!disabledRun;
-    const btnBaseStepRun = document.getElementById("btnBaseStepRun");
-    if (btnBaseStepRun) btnBaseStepRun.disabled = !!disabledJog;
+    const btnToolStepRun = document.getElementById("btnToolStepRun");
+    if (btnToolStepRun) btnToolStepRun.disabled = !!disabledJog;
     const jogBtns = document.querySelectorAll(".jogBtn");
     jogBtns.forEach((btn)=>{ btn.disabled = !!disabledJog; });
   }
@@ -671,15 +677,11 @@ rot(rad): ...</div>
   }
 
   function getQModelNow(){
-    if (latestState && Array.isArray(latestState.q_model) && latestState.q_model.length >= 6){
-      const qModel = latestState.q_model.slice(0, 6).map(toNum);
-      if (qModel.every(Number.isFinite)) return qModel;
+    if (!latestState || !Array.isArray(latestState.q_model) || latestState.q_model.length < 6){
+      return null;
     }
-    if (latestState && Array.isArray(latestState.q) && latestState.q.length >= 6){
-      const qHw = latestState.q.slice(0, 6).map(toNum);
-      if (qHw.every(Number.isFinite)) return qHw;
-    }
-    return null;
+    const qModel = latestState.q_model.slice(0, 6).map(toNum);
+    return qModel.every(Number.isFinite) ? qModel : null;
   }
 
   async function waitJogArmed(timeoutMs = 1200){
@@ -954,12 +956,6 @@ rot(rad): ...</div>
     motionInterlockUntilTs = Date.now() + 1500;
     refreshMotionButtonsState();
     const opMode = document.getElementById("opModeSel").value;
-    if (opMode === "auto_mode"){
-      const t = await post(`${API.src}?m=auto`);
-      log("切到 AUTO(PLC) -> " + t.trim());
-      return;
-    }
-
     // "机器人调试" stays in pure HMI direct command mode; all other modes reuse the PLC case state machine.
     if (opMode === "robot_debug"){
       if (fmt === "joint"){
@@ -976,7 +972,7 @@ rot(rad): ...</div>
         await post(`${API.debugTarget}?fmt=joint&space=model&q=${encodeURIComponent(q)}`);
         const t = await post(`${API.plc}?cmd=101`);
         log("机器人调试 -> case 101 (PTP关节角) -> " + t.trim());
-      } else if (fmt === "base") {
+      } else if (fmt === "base" || fmt === "tool") {
         const pRaw = [
           document.getElementById("x").value,
           document.getElementById("y").value,
@@ -987,13 +983,13 @@ rot(rad): ...</div>
         ];
         const normalized = normalizeBaseDeltaInput(pRaw);
         if (!normalized){
-          log("机器人调试 -> BASE增量输入非法（请检查 X/Y/Z/RX/RY/RZ）");
+          log("机器人调试 -> TOOL增量输入非法（请检查 X/Y/Z/RX/RY/RZ）");
           return;
         }
-        const t = await post(`${API.hmiBase}?p=${encodeURIComponent(normalized.values.join(","))}`);
-        log(`机器人调试 -> case 102 (BASE增量) -> ${t.trim()} | 输入单位推断: ${normalized.hint}`);
+        const t = await post(`${API.hmiTool}?p=${encodeURIComponent(normalized.values.join(","))}`);
+        log(`机器人调试 -> case 103 (TOOL增量) -> ${t.trim()} | 输入单位推断: ${normalized.hint}`);
       } else {
-        log("机器人调试当前只支持 关节角(case101) 和 BASE增量(case102)");
+        log("机器人调试当前只支持 关节角(case101) 和 TOOL增量(case103)");
       }
       return;
     }
@@ -1043,21 +1039,21 @@ rot(rad): ...</div>
       log(`视觉标定(case400)启动 -> ${String(t).trim()}（自动采集并标定）`);
     });
   }
-  async function apiRunBaseIncrement(){
-    await withMotionCommandLock("BASE增量", async ()=> {
+  async function apiRunToolIncrement(){
+    await withMotionCommandLock("TOOL增量", async ()=> {
       if (!guardRunTrigger()){
         return;
       }
       if (latestState && stateEstopLatched(latestState)){
-        log("BASE增量拒绝: 急停锁存中，请先解除急停");
+        log("TOOL增量拒绝: 急停锁存中，请先解除急停");
         return;
       }
       if (latestState && !stateMotionReady(latestState)){
-        log("BASE增量拒绝: 控制器未就绪（motion_ready=false）");
+        log("TOOL增量拒绝: 控制器未就绪（motion_ready=false）");
         return;
       }
       await stopJogSession(false);
-      setCmdFmt("base");
+      setCmdFmt("tool");
       const raw = [
         document.getElementById("x").value,
         document.getElementById("y").value,
@@ -1068,22 +1064,22 @@ rot(rad): ...</div>
       ];
       const normalized = normalizeBaseDeltaInput(raw);
       if (!normalized){
-        log("BASE增量执行失败: 输入非法（请检查 X/Y/Z/RX/RY/RZ）");
+        log("TOOL增量执行失败: 输入非法（请检查 X/Y/Z/RX/RY/RZ）");
         return;
       }
-      const t = await post(`${API.hmiBase}?p=${encodeURIComponent(normalized.values.join(","))}`);
+      const t = await post(`${API.hmiTool}?p=${encodeURIComponent(normalized.values.join(","))}`);
       const ret = String(t).trim();
       if (ret === "e_stop_latched"){
-        log("BASE增量拒绝: 急停锁存中，请先解除急停");
+        log("TOOL增量拒绝: 急停锁存中，请先解除急停");
         return;
       }
       if (ret === "motion_not_ready"){
-        log("BASE增量拒绝: 控制器未就绪（motion_ready=false）");
+        log("TOOL增量拒绝: 控制器未就绪（motion_ready=false）");
         return;
       }
       motionInterlockUntilTs = Date.now() + 1200;
       refreshMotionButtonsState();
-      log(`BASE增量执行(case102) -> ${ret} | 输入单位推断: ${normalized.hint}`);
+      log(`TOOL增量执行(case103) -> ${ret} | 输入单位推断: ${normalized.hint}`);
     });
   }
   async function apiStop(){
@@ -1139,15 +1135,14 @@ rot(rad): ...</div>
   function degToRad(deg){ return deg * Math.PI / 180; }
 
   function getJointInputValues(){
-    return ["j1","j2","j3","j4","j5","j6"].map(parseFiniteInput);
+    return JOINT_INPUT_IDS.map(parseFiniteInput);
   }
 
   function setJointInputValues(arr){
-    const ids = ["j1","j2","j3","j4","j5","j6"];
     for (let i = 0; i < 6; ++i){
       const v = Number(arr[i]);
       if (!Number.isFinite(v)) continue;
-      document.getElementById(ids[i]).value = v.toFixed(6);
+      document.getElementById(JOINT_INPUT_IDS[i]).value = v.toFixed(6);
     }
   }
 
@@ -1242,11 +1237,10 @@ rot(rad): ...</div>
   function primeJointInputs(arr){
     if (jointInputsPrimed) return;
     if (!Array.isArray(arr) || arr.length < 6) return;
-    const ids = ["j1","j2","j3","j4","j5","j6"];
     for (let i = 0; i < 6; ++i){
       const v = Number(arr[i]);
       if (!Number.isFinite(v)) return;
-      document.getElementById(ids[i]).value = v.toFixed(6);
+      document.getElementById(JOINT_INPUT_IDS[i]).value = v.toFixed(6);
     }
     jointInputsPrimed = true;
   }
@@ -1261,15 +1255,15 @@ rot(rad): ...</div>
   function fillJointBox(qModel, qHw){
     const qm = (Array.isArray(qModel) && qModel.length>=6) ? qModel.map(toNum) : [NaN,NaN,NaN,NaN,NaN,NaN];
     const qh = (Array.isArray(qHw) && qHw.length>=6) ? qHw.map(toNum) : [NaN,NaN,NaN,NaN,NaN,NaN];
-    const qh13 = qh.slice(0,3);
-    const qh46 = qh.slice(3,6);
     const qm13 = qm.slice(0,3);
     const qm46 = qm.slice(3,6);
+    const qh13 = qh.slice(0,3);
+    const qh46 = qh.slice(3,6);
     document.getElementById("qBox").textContent =
-      `J1-3(hw rad): ${fmt6(qh13)}\n` +
-      `J4-6(hw rad): ${fmt6(qh46)}\n` +
       `J1-3(model rad): ${fmt6(qm13)}\n` +
-      `J4-6(model rad): ${fmt6(qm46)}`;
+      `J4-6(model rad): ${fmt6(qm46)}\n` +
+      `J1-3(hw rad): ${fmt6(qh13)}\n` +
+      `J4-6(hw rad): ${fmt6(qh46)}`;
   }
 
   async function pollState(){
@@ -1309,10 +1303,10 @@ rot(rad): ...</div>
       const pct = Number(s.speed_pct ?? 20);
       document.getElementById("speedPctActual").textContent = `${pct}%`;
 
-      fillJointBox(Array.isArray(s.q_model) ? s.q_model : s.q, s.q);
+      fillJointBox(s.q_model, s.q);
       fillPoseBox("tcpBox", s.tcp);
       fillPoseBox("camPoseBox", s.camera_pose);
-      primeJointInputs(Array.isArray(s.q_model) ? s.q_model : s.q);
+      primeJointInputs(s.q_model);
       if (document.activeElement !== document.getElementById("speedPct")){
         document.getElementById("speedPct").value = pct;
         document.getElementById("speedPctText").textContent = `${pct}%`;

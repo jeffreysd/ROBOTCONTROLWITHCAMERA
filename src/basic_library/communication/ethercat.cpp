@@ -1,5 +1,6 @@
 #include "ethercat.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -26,6 +27,18 @@ namespace
     static const int8_t kOpMode_CSP = 0x08; // Cyclic Synchronous Position
     static const uint32_t kInitStableCycles =
         (uint32_t)((1000000000ULL + (uint64_t)CYCLE_TIME - 1ULL) / (uint64_t)CYCLE_TIME);
+    static const uint32_t kDiagWcBadSoftCycles =
+        (uint32_t)((20000000ULL + (uint64_t)CYCLE_TIME - 1ULL) / (uint64_t)CYCLE_TIME); // 20ms
+    static const uint32_t kDiagWcBadHardCycles =
+        (uint32_t)((100000000ULL + (uint64_t)CYCLE_TIME - 1ULL) / (uint64_t)CYCLE_TIME); // 100ms
+    static const uint32_t kDiagOpNotEnabledLongCycles =
+        (uint32_t)((300000000ULL + (uint64_t)CYCLE_TIME - 1ULL) / (uint64_t)CYCLE_TIME); // 300ms
+    static const int64_t kDiagRtLagSoftNs =
+        (int64_t)std::max<uint64_t>(1000000ULL, 2ULL * (uint64_t)CYCLE_TIME); // max(1ms,2 cycles)
+    static const int64_t kDiagRtLagHardNs =
+        (int64_t)std::max<uint64_t>(3000000ULL, 5ULL * (uint64_t)CYCLE_TIME); // max(3ms,5 cycles)
+    static const int32_t kDiagFollowingErrorSoftCounts = 1200;
+    static const int32_t kDiagFollowingErrorHardCounts = 3500;
 
     inline bool sw_match(uint16_t sw, uint16_t mask, uint16_t value) { return (sw & mask) == value; }
     enum class Ds402State : uint8_t
@@ -298,6 +311,57 @@ bool EtherCATMaster::Get_Axis_Diag(std::array<AxisDiag, AXES> &out) const
     return true;
 }
 
+bool EtherCATMaster::Get_Comm_Fault_Diagnosis(CommFaultDiagnosis &out) const
+{
+    uint64_t s1 = 0;
+    uint64_t s2 = 0;
+    do
+    {
+        s1 = comm_diag_seq_.load(std::memory_order_acquire);
+        if (s1 & 1ULL)
+            continue;
+
+        out.comm_fault_active = comm_diag_active_.load(std::memory_order_relaxed);
+        out.drive_fault_active = comm_diag_drive_fault_.load(std::memory_order_relaxed);
+        out.fault_axis = comm_diag_fault_axis_.load(std::memory_order_relaxed);
+        out.status_word = comm_diag_status_word_.load(std::memory_order_relaxed);
+        out.error_code = comm_diag_error_code_.load(std::memory_order_relaxed);
+        out.following_error = comm_diag_following_error_.load(std::memory_order_relaxed);
+        out.wc_bad_consec = wc_bad_consec_.load(std::memory_order_relaxed);
+        out.op_not_enabled_consec = op_not_enabled_consec_.load(std::memory_order_relaxed);
+        out.rt_cycle_lag_ns = rt_cycle_lag_ns_.load(std::memory_order_relaxed);
+        out.rt_cycle_lag_max_ns = rt_cycle_lag_max_ns_.load(std::memory_order_relaxed);
+        out.rt_overrun_total = rt_cycle_overrun_total_.load(std::memory_order_relaxed);
+        out.cause = static_cast<CommFaultCause>(comm_diag_cause_.load(std::memory_order_relaxed));
+        out.hw_score = comm_diag_hw_score_.load(std::memory_order_relaxed);
+        out.sw_score = comm_diag_sw_score_.load(std::memory_order_relaxed);
+        out.cause_flags = comm_diag_flags_.load(std::memory_order_relaxed);
+
+        s2 = comm_diag_seq_.load(std::memory_order_acquire);
+    } while (s1 != s2);
+
+    out.update_seq = s2;
+    return (s2 != 0ULL);
+}
+
+const char *EtherCATMaster::CommFaultCauseToString(CommFaultCause cause)
+{
+    switch (cause)
+    {
+    case CommFaultCause::none:
+        return "none";
+    case CommFaultCause::hardware:
+        return "hardware";
+    case CommFaultCause::program:
+        return "program";
+    case CommFaultCause::mixed:
+        return "mixed";
+    case CommFaultCause::unknown:
+    default:
+        return "unknown";
+    }
+}
+
 void EtherCATMaster::Set_PP_Control_Options(bool, bool, bool, bool)
 {
     // CSP 版本：为兼容上层保留接口，不改变行为
@@ -466,7 +530,7 @@ int EtherCATMaster::Get_Target_Deadband_Counts() const
 
 const char *EtherCATMaster::Get_Patch_Version() const
 {
-    return "2026-01-24-deadband-v1";
+    return "2026-03-27-comm-diagnosis-v1";
 }
 
 bool EtherCATMaster::Has_Fault() const
@@ -1024,30 +1088,130 @@ void EtherCATMaster::Update_Shadow_Feedback()
 
 void EtherCATMaster::Update_Fault_Flag_RT()
 {
-    bool any_fault = false;
+    bool drive_fault = false;
     int first_fault_axis = -1;
+    uint16_t fault_sw = 0;
+    uint16_t fault_ec = 0;
+    int32_t fault_fe = 0;
 
     for (int si = 0; si < SLAVE_NUMBER; ++si)
     {
         for (int mi = 0; mi < MOTOR_PER_SLAVE; ++mi)
         {
             const uint16_t sw = pdo_->slave[si].sensor[mi].status_word;
-            // const uint16_t ec = pdo_->slave[si].sensor[mi].error_code;
+            const uint16_t ec = pdo_->slave[si].sensor[mi].error_code;
+            const int32_t fe = pdo_->slave[si].sensor[mi].following_error_actual_value;
             const Ds402State st = ds402_state(sw);
             if (st == Ds402State::FAULT || st == Ds402State::FAULT_REACTION_ACTIVE)
             {
-                any_fault = true;
+                drive_fault = true;
                 if (first_fault_axis < 0)
+                {
                     first_fault_axis = si * MOTOR_PER_SLAVE + mi;
+                    fault_sw = sw;
+                    fault_ec = ec;
+                    fault_fe = fe;
+                }
                 break;
             }
         }
-        if (any_fault)
+        if (drive_fault)
             break;
     }
 
-    fault_active_.store(any_fault, std::memory_order_relaxed);
+    fault_active_.store(drive_fault, std::memory_order_relaxed);
     last_fault_axis_.store(first_fault_axis, std::memory_order_relaxed);
+
+    const uint32_t wc_bad = wc_bad_consec_.load(std::memory_order_relaxed);
+    const bool pdo_ready = pdo_ready_latched_.load(std::memory_order_relaxed);
+    const uint32_t op_not_enabled = op_not_enabled_consec_.load(std::memory_order_relaxed);
+    const int64_t cycle_lag_ns = rt_cycle_lag_ns_.load(std::memory_order_relaxed);
+    const int64_t cycle_lag_max_ns = rt_cycle_lag_max_ns_.load(std::memory_order_relaxed);
+
+    const bool wc_drop_soft = (wc_bad >= kDiagWcBadSoftCycles);
+    const bool wc_drop_hard = (wc_bad >= kDiagWcBadHardCycles);
+    const bool op_not_enabled_long = pdo_ready && (op_not_enabled >= kDiagOpNotEnabledLongCycles);
+    const bool lag_spike_soft = (cycle_lag_ns >= kDiagRtLagSoftNs);
+    const bool lag_spike_hard = (cycle_lag_ns >= kDiagRtLagHardNs);
+
+    uint32_t hw_score = 0;
+    uint32_t sw_score = 0;
+    uint32_t flags = 0;
+
+    if (wc_drop_soft)
+    {
+        flags |= kCommDiagFlagWcDrop;
+        hw_score += wc_drop_hard ? 4u : 2u;
+    }
+    if (!pdo_ready && wc_drop_soft)
+    {
+        flags |= kCommDiagFlagPdoNotReady;
+        hw_score += 1u;
+    }
+    if (op_not_enabled_long)
+    {
+        flags |= kCommDiagFlagOpNotEnabledLong;
+        hw_score += 1u;
+    }
+    if (lag_spike_soft)
+    {
+        flags |= kCommDiagFlagRtLagSpike;
+        sw_score += lag_spike_hard ? 3u : 1u;
+    }
+    if (cycle_lag_max_ns >= (2 * kDiagRtLagHardNs))
+    {
+        sw_score += 1u;
+    }
+
+    if (drive_fault)
+    {
+        flags |= kCommDiagFlagDs402Fault;
+        if (fault_ec != 0u)
+        {
+            flags |= kCommDiagFlagDriveErrorCode;
+            hw_score += 2u;
+        }
+        const int64_t fe_abs = std::llabs((long long)fault_fe);
+        if (fe_abs >= (int64_t)kDiagFollowingErrorSoftCounts)
+        {
+            flags |= kCommDiagFlagFollowingErrorLarge;
+            if (fault_ec == 0u && !wc_drop_soft)
+                sw_score += (fe_abs >= (int64_t)kDiagFollowingErrorHardCounts) ? 3u : 1u;
+            else
+                hw_score += 1u;
+        }
+        if (fault_ec == 0u && !wc_drop_soft && !lag_spike_soft)
+            sw_score += 1u;
+    }
+
+    const bool comm_fault_active = drive_fault || wc_drop_soft || op_not_enabled_long;
+    CommFaultCause cause = CommFaultCause::none;
+    if (comm_fault_active)
+    {
+        if (hw_score == 0u && sw_score == 0u)
+            cause = CommFaultCause::unknown;
+        else if (hw_score >= sw_score + 2u)
+            cause = CommFaultCause::hardware;
+        else if (sw_score >= hw_score + 2u)
+            cause = CommFaultCause::program;
+        else if (hw_score > 0u && sw_score > 0u)
+            cause = CommFaultCause::mixed;
+        else
+            cause = CommFaultCause::unknown;
+    }
+
+    comm_diag_seq_.fetch_add(1, std::memory_order_acq_rel); // odd: writing
+    comm_diag_active_.store(comm_fault_active, std::memory_order_relaxed);
+    comm_diag_drive_fault_.store(drive_fault, std::memory_order_relaxed);
+    comm_diag_fault_axis_.store(first_fault_axis, std::memory_order_relaxed);
+    comm_diag_status_word_.store(fault_sw, std::memory_order_relaxed);
+    comm_diag_error_code_.store(fault_ec, std::memory_order_relaxed);
+    comm_diag_following_error_.store(fault_fe, std::memory_order_relaxed);
+    comm_diag_cause_.store((int)cause, std::memory_order_relaxed);
+    comm_diag_hw_score_.store(hw_score, std::memory_order_relaxed);
+    comm_diag_sw_score_.store(sw_score, std::memory_order_relaxed);
+    comm_diag_flags_.store(flags, std::memory_order_relaxed);
+    comm_diag_seq_.fetch_add(1, std::memory_order_release); // even: stable
 }
 
 void EtherCATMaster::Enable_Motor_RT_CSP()
@@ -1464,6 +1628,7 @@ void EtherCATMaster::Cyclic_Task()
         timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         const int64_t lag_ns = (int64_t)ts_to_ns(now_ts) - (int64_t)ts_to_ns(next_ts);
+        rt_cycle_lag_ns_.store(lag_ns, std::memory_order_relaxed);
         if (lag_ns > (int64_t)(CYCLE_TIME / 2ULL))
         {
             ++overrun_total;
@@ -1480,6 +1645,8 @@ void EtherCATMaster::Cyclic_Task()
                 last_overrun_log = now_wall;
             }
         }
+        rt_cycle_overrun_total_.store(overrun_total, std::memory_order_relaxed);
+        rt_cycle_lag_max_ns_.store(max_lag_ns, std::memory_order_relaxed);
 
         // 使用计划时间作为 application_time（而不是 now_ts），降低抖动
         ecrt_master_application_time(master_, ts_to_ns(next_ts));

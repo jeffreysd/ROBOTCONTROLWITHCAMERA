@@ -78,6 +78,7 @@ bool IsSolveBudgetExceeded(const std::chrono::steady_clock::time_point& start_ti
 struct CandidateQualityRank {
     int stop_violation{1};
     int monotonic_zero_crossings{std::numeric_limits<int>::max()};
+    int boundary_relaxed_segments{std::numeric_limits<int>::max()};
     double monotonic_violation{std::numeric_limits<double>::infinity()};
     double velocity_flip_penalty{std::numeric_limits<double>::infinity()};
     double interior_stop_penalty{std::numeric_limits<double>::infinity()};
@@ -105,6 +106,9 @@ bool IsCandidateRankBetter(const CandidateQualityRank& lhs,
     }
     if (lhs.monotonic_zero_crossings != rhs.monotonic_zero_crossings) {
         return lhs.monotonic_zero_crossings < rhs.monotonic_zero_crossings;
+    }
+    if (lhs.boundary_relaxed_segments != rhs.boundary_relaxed_segments) {
+        return lhs.boundary_relaxed_segments < rhs.boundary_relaxed_segments;
     }
     int c = CompareDouble(lhs.monotonic_violation, rhs.monotonic_violation, 1e-6);
     if (c != 0) {
@@ -154,7 +158,7 @@ std::vector<double> BuildRuckigVelocityScaleCandidates(bool enable_knot_velocity
     // Keep default candidate search away from ultra-low knot scales.
     // Very small scales often produce long quasi-sinusoidal speed envelopes.
     const double min_candidate_scale =
-        GetEnvDoubleOrDefault("SIMDIAG_RUCKIG_MIN_KNOT_SCALE_CANDIDATE", 0.80, 0.0, 1.0);
+        GetEnvDoubleOrDefault("SIMDIAG_RUCKIG_MIN_KNOT_SCALE_CANDIDATE", 0.55, 0.0, 1.0);
     const bool allow_zero_scale =
         GetEnvBoolOrDefault("SIMDIAG_RUCKIG_ALLOW_ZERO_KNOT_SCALE", false);
     const std::array<double, 14> base{
@@ -3325,6 +3329,7 @@ bool TrajectoryTimeParameterizer::ParameterizeSeptic(const TimeParameterizationR
         CandidateQualityRank rank;
         rank.stop_violation = has_stop_violation ? 1 : 0;
         rank.monotonic_zero_crossings = monotonic_zero_crossings;
+        rank.boundary_relaxed_segments = 0;
         rank.monotonic_violation = monotonic_violation;
         rank.velocity_flip_penalty = velocity_flip_penalty;
         rank.interior_stop_penalty = interior_stop_penalty;
@@ -3476,7 +3481,7 @@ bool TrajectoryTimeParameterizer::ParameterizeRuckig(const TimeParameterizationR
         enable_knot_velocity &&
         request.joint_path.q_knots.size() > 2;
     const double continuity_min_knot_scale = continuity_priority
-        ? GetEnvDoubleOrDefault("SIMDIAG_CART_CONTINUITY_MIN_KNOT_SCALE", 0.75, 0.0, 1.0)
+        ? GetEnvDoubleOrDefault("SIMDIAG_CART_CONTINUITY_MIN_KNOT_SCALE", 0.60, 0.0, 1.0)
         : 0.05;
     const double continuity_stop_floor_ratio_ruckig = continuity_priority
         ? GetEnvDoubleOrDefault("SIMDIAG_CART_CONTINUITY_STOP_FLOOR_RATIO", 0.05, 0.05, 0.95)
@@ -3570,7 +3575,7 @@ bool TrajectoryTimeParameterizer::ParameterizeRuckig(const TimeParameterizationR
     constexpr double kBoundaryTolDq = 2e-7;
     constexpr double kBoundaryTolDdq = 2e-6;
     const double boundary_hard_dq_jump_max = GetEnvDoubleOrDefault(
-        "SIMDIAG_RUCKIG_BOUNDARY_DQ_JUMP_MAX", 0.03, 0.0, 2.0);
+        "SIMDIAG_RUCKIG_BOUNDARY_DQ_JUMP_MAX", 0.05, 0.0, 2.0);
     const double boundary_hard_ddq_jump_max = GetEnvDoubleOrDefault(
         "SIMDIAG_RUCKIG_BOUNDARY_DDQ_JUMP_MAX", 1.0, 0.0, 50.0);
     const Eigen::VectorXd zero_vec = Eigen::VectorXd::Zero(mapper_.dof());
@@ -3639,7 +3644,12 @@ bool TrajectoryTimeParameterizer::ParameterizeRuckig(const TimeParameterizationR
         double max_boundary_q_jump = 0.0;
         double max_boundary_dq_jump = 0.0;
         double max_boundary_ddq_jump = 0.0;
+        int boundary_relaxed_segments = 0;
         bool attempt_success = true;
+        const double relaxed_vel_blend = ClampScalar(
+            GetEnvDoubleOrDefault("SIMDIAG_RUCKIG_BOUNDARY_RELAX_V_BLEND", 0.0, 0.0, 1.0), 0.0, 1.0);
+        const double relaxed_acc_blend = ClampScalar(
+            GetEnvDoubleOrDefault("SIMDIAG_RUCKIG_BOUNDARY_RELAX_A_BLEND", 0.0, 0.0, 1.0), 0.0, 1.0);
 
         for (std::size_t i = 1; i < request.joint_path.q_knots.size(); ++i) {
             if (IsSolveBudgetExceeded(t_total_begin, solve_budget_s)) {
@@ -3720,16 +3730,43 @@ bool TrajectoryTimeParameterizer::ParameterizeRuckig(const TimeParameterizationR
             RuckigUpdateRolloutDiag segment_diag;
             std::string solve_error;
             bool segment_ok = false;
+            bool segment_used_relaxed_boundary = false;
             try {
                 segment_ok = solve_with_current_boundary(&solve_error, &segment_diag);
                 if (!segment_ok) {
-                    // Retry once without boundary derivative constraints to reduce
-                    // false hard failures from dense-knot derivative coupling.
+                    // Retry 1: relax boundary derivatives toward zero instead of
+                    // hard-resetting immediately. This keeps segment continuity
+                    // tighter and reduces stop-go ripple artifacts.
+                    const auto saved_current_velocity = input.current_velocity;
+                    const auto saved_current_acceleration = input.current_acceleration;
+                    const auto saved_target_velocity = input.target_velocity;
+                    const auto saved_target_acceleration = input.target_acceleration;
+                    for (std::size_t j = 0; j < input.current_velocity.size(); ++j) {
+                        input.current_velocity[j] *= relaxed_vel_blend;
+                        input.target_velocity[j] *= relaxed_vel_blend;
+                        input.current_acceleration[j] *= relaxed_acc_blend;
+                        input.target_acceleration[j] *= relaxed_acc_blend;
+                    }
+                    segment_ok = solve_with_current_boundary(&solve_error, &segment_diag);
+                    if (segment_ok) {
+                        segment_used_relaxed_boundary = true;
+                    } else {
+                        input.current_velocity = saved_current_velocity;
+                        input.current_acceleration = saved_current_acceleration;
+                        input.target_velocity = saved_target_velocity;
+                        input.target_acceleration = saved_target_acceleration;
+                    }
+                }
+                if (!segment_ok) {
+                    // Retry 2: full boundary reset as last resort for robustness.
                     std::fill(input.current_velocity.begin(), input.current_velocity.end(), 0.0);
                     std::fill(input.current_acceleration.begin(), input.current_acceleration.end(), 0.0);
                     std::fill(input.target_velocity.begin(), input.target_velocity.end(), 0.0);
                     std::fill(input.target_acceleration.begin(), input.target_acceleration.end(), 0.0);
                     segment_ok = solve_with_current_boundary(&solve_error, &segment_diag);
+                    if (segment_ok) {
+                        segment_used_relaxed_boundary = true;
+                    }
                 }
             } catch (const std::exception& ex) {
                 last_failure_reason = std::string("Ruckig input validation threw: ") + ex.what();
@@ -3740,6 +3777,9 @@ bool TrajectoryTimeParameterizer::ParameterizeRuckig(const TimeParameterizationR
                 last_failure_reason = solve_error.empty() ? "Ruckig segment solve failed." : solve_error;
                 attempt_success = false;
                 break;
+            }
+            if (segment_used_relaxed_boundary) {
+                ++boundary_relaxed_segments;
             }
 
             if (use_ruckig_update_solver) {
@@ -3898,6 +3938,8 @@ bool TrajectoryTimeParameterizer::ParameterizeRuckig(const TimeParameterizationR
             0.30 * max_boundary_ddq_jump;
         const double low_velocity_scale_penalty =
             std::max(0.0, continuity_min_knot_scale - velocity_scale);
+        const double boundary_relax_penalty =
+            static_cast<double>(boundary_relaxed_segments);
         const double update_diag_mean_calc_us =
             (update_diag_steps > 0) ? (update_diag_calc_us_sum / static_cast<double>(update_diag_steps)) : 0.0;
         const double soft_score =
@@ -3909,10 +3951,12 @@ bool TrajectoryTimeParameterizer::ParameterizeRuckig(const TimeParameterizationR
             0.08 * duration_roughness_penalty +
             0.45 * preferred_shape_error * std::max(1.0, t_accum) +
             0.0002 * update_diag_mean_calc_us +
+            0.35 * boundary_relax_penalty +
             continuity_low_scale_weight_ruckig * low_velocity_scale_penalty;
         CandidateQualityRank rank;
         rank.stop_violation = has_stop_violation ? 1 : 0;
         rank.monotonic_zero_crossings = 0;
+        rank.boundary_relaxed_segments = boundary_relaxed_segments;
         rank.monotonic_violation = 0.0;
         rank.velocity_flip_penalty = velocity_flip_penalty;
         rank.interior_stop_penalty = interior_stop_penalty;

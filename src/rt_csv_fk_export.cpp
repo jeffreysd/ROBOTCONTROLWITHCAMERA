@@ -247,7 +247,7 @@ std::unique_ptr<RobotArm> BuildOfflineArm(const fs::path& urdf_override, std::st
     vmax << 1.75, 1.64, 2.09, 3.576, 3.837, 4.535;
     amax << 5, 5, 5, 20, 20, 20;
     jmax << 40, 40, 40, 80, 80, 80;
-    offset << 0.041289345, 0.979353698, -0.031933062, 0.034033398, -0.005741836, -3.021913259;
+    offset << -0.041136400, 0.979458327, -0.031991300, -0.034044000, -0.005735440, -3.021910000;
     Eigen::VectorXd joint_sign = Eigen::VectorXd::Ones(6);
 
     Eigen::VectorXd k_weight(6), k_a(6), k_d(6);
