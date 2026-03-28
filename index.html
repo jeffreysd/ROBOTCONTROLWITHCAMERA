@@ -499,6 +499,7 @@ rot(rad): ...</div>
   const logLines = [];
   let jointInputsPrimed = false;
   let latestState = null;
+  let lastHmiNoticeSeq = 0;
   let lastRunTriggerTs = 0;
   let motionCommandBusy = false;
   let motionInterlockUntilTs = 0;
@@ -1001,7 +1002,7 @@ rot(rad): ...</div>
     }
     if (plcCase === 400){
       const t = await post(API.hmiHandeye);
-      log(`触发 PLC case 400 (手眼标定) -> ${t.trim()}`);
+      log(`触发 PLC case 400 (手眼标定拍照) -> ${t.trim()}`);
       return;
     }
     if (fmt !== "joint"){
@@ -1036,7 +1037,7 @@ rot(rad): ...</div>
       const t = await post(API.hmiHandeye);
       motionInterlockUntilTs = Date.now() + 1200;
       refreshMotionButtonsState();
-      log(`视觉标定(case400)启动 -> ${String(t).trim()}（自动采集并标定）`);
+      log(`视觉标定(case400)拍照请求 -> ${String(t).trim()}（手动移动后逐次拍照，满25次自动计算）`);
     });
   }
   async function apiRunToolIncrement(){
@@ -1271,6 +1272,12 @@ rot(rad): ...</div>
       const r = await fetch(API.state);
       const s = await r.json();
       latestState = s;
+      const noticeSeq = Number(s && s.hmi_notice_seq);
+      if (Number.isFinite(noticeSeq) && noticeSeq > lastHmiNoticeSeq){
+        lastHmiNoticeSeq = noticeSeq;
+        const notice = (s && typeof s.hmi_notice === "string") ? s.hmi_notice.trim() : "";
+        if (notice) log(notice);
+      }
       const sidFloorRaw = Number(s && s.jog_sid_floor);
       if (Number.isFinite(sidFloorRaw) && sidFloorRaw >= 0){
         // Keep frontend sid monotonic with backend floor, especially after page reload.

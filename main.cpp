@@ -901,6 +901,8 @@ struct UiStatus
     bool feedback_ready{false};
     bool motion_ready{false};
     bool e_stop_latched{false};
+    uint64_t hmi_notice_seq{0};
+    std::string hmi_notice;
 };
 
 static UiCmd g_ui_cmd;
@@ -913,6 +915,28 @@ static std::atomic<bool> g_handeye_active{false};
 // Latch when idle fault pulses flap repeatedly. Requires clear_fault to release.
 static std::atomic<bool> g_idle_fault_hold{false};
 static std::atomic<uint64_t> g_idle_fault_hold_until_ms{0};
+
+static std::string JsonEscape(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const unsigned char ch : s)
+    {
+        switch (ch)
+        {
+        case '\"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (ch >= 0x20)
+                out.push_back(static_cast<char>(ch));
+            break;
+        }
+    }
+    return out;
+}
 
 static inline bool RejectIfEstop(httplib::Response& res)
 {
@@ -1047,7 +1071,9 @@ struct HandEyeSampleRecord
 {
     int sample_idx{-1};
     bool accepted{false};
+    uint64_t capture_unix_ms{0};
     std::string image_path;
+    std::string depth_path;
     std::string pose_path;
     std::string annotated_path;
     double reproj_rmse{std::numeric_limits<double>::quiet_NaN()};
@@ -1077,6 +1103,8 @@ struct HandEyeCalibrationState
     };
 
     bool active{false};
+    bool manual_mode{false};
+    bool manual_capture_pending{false};
     bool finalized{false};
     std::string fail_reason;
     std::filesystem::path out_dir;
@@ -1093,8 +1121,10 @@ struct HandEyeCalibrationState
     Eigen::VectorXd active_target_pose{Eigen::VectorXd::Zero(6)};
     Eigen::VectorXd active_target_q_goal_hw{Eigen::VectorXd::Zero(6)};
     Eigen::VectorXd active_start_q_hw{Eigen::VectorXd::Zero(6)};
+    int active_target_idx{-1};
     double active_plan_delta_inf{0.0};
     std::array<double, 6> joint_delta_limit_rad{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+    std::vector<int> target_reject_streak;
     std::array<double, 6> tool_to_camera_pose_xyzrpy{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
     int total_capture_attempts{0};
     int capture_retry_same_pose{0};
@@ -1104,20 +1134,23 @@ struct HandEyeCalibrationState
     bool require_more_samples_after_quality_fail{false};
     int finalize_quality_retry_count{0};
     int settle_ok_consec{0};
+    int capture_invalid_q_consec{0};
+    int j5_synth_last_fail_sign{0};
     int speed_pct_before{20};
     bool speed_override_active{false};
     int board_squares_x{5};
     int board_squares_y{7};
-    double board_square_size_m{0.025};
-    double board_marker_size_m{0.0185};
+    double board_square_size_m{0.047};
+    double board_marker_size_m{0.047 * (42.0 / 58.0)};
     std::chrono::steady_clock::time_point phase_deadline{};
 };
 
-static constexpr int kHandEyeRequiredSamples = 30;
+static constexpr int kHandEyeRequiredSamples = 25;
 static constexpr int kHandEyeBoardSquaresXDefault = 5;
 static constexpr int kHandEyeBoardSquaresYDefault = 7;
-static constexpr double kHandEyeBoardSquareSizeMDefault = 0.058;
+static constexpr double kHandEyeBoardSquareSizeMDefault = 0.047;
 static constexpr double kHandEyeBoardMarkerToSquareRatioDefault = 42.0 / 58.0;
+static constexpr int kHandEyeCaptureDelaySec = 5;
 static constexpr int kSpeedPctHardMin = 5;
 static constexpr int kSpeedPctUiMin = 10;
 static constexpr int kHandEyeAutoSpeedPct = 5;
@@ -1125,7 +1158,7 @@ static constexpr double kNormalAccScaleFloor = 0.35;
 static constexpr double kNormalJerkScaleFloor = 0.30;
 static constexpr double kHandEyeAccScaleFloor = 0.15;
 static constexpr double kHandEyeJerkScaleFloor = 0.10;
-static constexpr double kHandEyeJ5BracketMaxDeltaDeg = 10.0;
+static constexpr double kHandEyeJ5BracketMaxDeltaDeg = 30.0;
 
 struct HandEyeDetectionQualityGate
 {
@@ -1776,93 +1809,85 @@ static std::vector<Eigen::VectorXd> BuildHandEyeSamplingTargets(const Eigen::Vec
     if (center_pose.size() != 6 || !center_pose.allFinite())
         return targets;
 
-    // Use physical board size so sampling matches A3/A4/custom boards.
+    const Eigen::Matrix4d T_center = PoseVecToMatrix(center_pose);
     const double safe_board_width_m = std::clamp(board_width_m, 0.10, 0.80);
     const double safe_board_height_m = std::clamp(board_height_m, 0.10, 0.80);
-    const double base_step_m = std::clamp(
-        EnvDoubleOrDefault("HAND_EYE_GRID_STEP_M", 0.050), 0.025, 0.080);
-    constexpr double kEdgeMarginM = 0.002;   // keep a small board-edge safety margin
-    // Keep attitude variation conservative; excessive excursion degraded stability.
-    constexpr double kTiltPerStepRad = 0.022;
-    constexpr double kYawPerStepRad = 0.015;
+    const double board_short_m = std::min(safe_board_width_m, safe_board_height_m);
 
-    const double x_limit = std::max(0.0, 0.5 * safe_board_width_m - kEdgeMarginM);
-    const double y_limit = std::max(0.0, 0.5 * safe_board_height_m - kEdgeMarginM);
-    if (x_limit <= 1e-9 || y_limit <= 1e-9)
+    // Relative motion profile around current TCP pose.
+    const double span_xy_m = std::clamp(board_short_m * 0.25, 0.015, 0.045);
+    const double span_z_m = std::clamp(board_short_m * 0.15, 0.010, 0.030);
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const double rot_small_rad = 6.0 * kDegToRad;
+    const double rot_mid_rad = 10.0 * kDegToRad;
+    const double yaw_span_rad = 24.0 * kDegToRad;
+    const double yaw_extreme_rad = std::clamp(kHandEyeJ5BracketMaxDeltaDeg * kDegToRad,
+                                              yaw_span_rad,
+                                              35.0 * kDegToRad);
+
+    struct RelativeShot
     {
-        targets.push_back(center_pose);
-        std::cout << "[main:case 400] board size invalid for sampling, fallback center only"
-                  << " board_mm=" << (safe_board_width_m * 1000.0) << "x"
-                  << (safe_board_height_m * 1000.0) << "\n";
-        return targets;
-    }
-    const int half_steps_cap = std::clamp(
-        EnvIntOrDefault("HAND_EYE_GRID_HALF_STEPS_MAX", 6), 1, 12);
-    const int half_steps_x = std::clamp(static_cast<int>(std::floor(x_limit / base_step_m)), 1, half_steps_cap);
-    const int half_steps_y = std::clamp(static_cast<int>(std::floor(y_limit / base_step_m)), 1, half_steps_cap);
-    const double step_x_m = x_limit / static_cast<double>(half_steps_x);
-    const double step_y_m = y_limit / static_cast<double>(half_steps_y);
+        double dx;
+        double dy;
+        double dz;
+        double rx;
+        double ry;
+        double rz;
+    };
 
-    const Eigen::Matrix4d T_center = PoseVecToMatrix(center_pose);
+    // All offsets are expressed in current tool frame and composed as T_center * T_offset.
+    const std::vector<RelativeShot> relative_shots{
+        {0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {+span_xy_m, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {-span_xy_m, 0.0, 0.0, 0.0, 0.0, 0.0},
+        {0.0, +span_xy_m, 0.0, 0.0, 0.0, 0.0},
+        {0.0, -span_xy_m, 0.0, 0.0, 0.0, 0.0},
+        {+0.70 * span_xy_m, +0.70 * span_xy_m, 0.0, 0.0, 0.0, 0.0},
+        {+0.70 * span_xy_m, -0.70 * span_xy_m, 0.0, 0.0, 0.0, 0.0},
+        {-0.70 * span_xy_m, +0.70 * span_xy_m, 0.0, 0.0, 0.0, 0.0},
+        {-0.70 * span_xy_m, -0.70 * span_xy_m, 0.0, 0.0, 0.0, 0.0},
+        {0.0, 0.0, +span_z_m, 0.0, 0.0, 0.0},
+        {0.0, 0.0, -span_z_m, 0.0, 0.0, 0.0},
+        {+0.85 * span_xy_m, 0.0, +0.60 * span_z_m, 0.0, 0.0, 0.0},
+        {-0.85 * span_xy_m, 0.0, +0.60 * span_z_m, 0.0, 0.0, 0.0},
+        {0.0, +0.85 * span_xy_m, -0.60 * span_z_m, 0.0, 0.0, 0.0},
+        {0.0, -0.85 * span_xy_m, -0.60 * span_z_m, 0.0, 0.0, 0.0},
+        {0.0, 0.0, 0.0, +rot_small_rad, 0.0, 0.0},
+        {0.0, 0.0, 0.0, -rot_small_rad, 0.0, 0.0},
+        {0.0, 0.0, 0.0, 0.0, +rot_small_rad, 0.0},
+        {0.0, 0.0, 0.0, 0.0, -rot_small_rad, 0.0},
+        {0.0, 0.0, 0.0, 0.0, 0.0, +yaw_span_rad},
+        {0.0, 0.0, 0.0, 0.0, 0.0, -yaw_span_rad},
+        {0.0, 0.0, 0.0, 0.0, 0.0, +yaw_extreme_rad},
+        {0.0, 0.0, 0.0, 0.0, 0.0, -yaw_extreme_rad},
+        {+0.25 * span_xy_m, 0.0, +0.25 * span_z_m, 0.0, 0.0, +yaw_extreme_rad},
+        {-0.25 * span_xy_m, 0.0, +0.25 * span_z_m, 0.0, 0.0, -yaw_extreme_rad},
+        {+0.60 * span_xy_m, 0.0, 0.0, +rot_mid_rad, 0.0, +0.50 * yaw_span_rad},
+        {-0.60 * span_xy_m, 0.0, 0.0, -rot_mid_rad, 0.0, -0.50 * yaw_span_rad},
+        {0.0, +0.60 * span_xy_m, 0.0, 0.0, +rot_mid_rad, -0.50 * yaw_span_rad},
+        {0.0, -0.60 * span_xy_m, 0.0, 0.0, -rot_mid_rad, +0.50 * yaw_span_rad},
+        {+0.55 * span_xy_m, +0.55 * span_xy_m, +0.50 * span_z_m, +rot_small_rad, -rot_small_rad, +0.35 * yaw_span_rad},
+        {+0.55 * span_xy_m, -0.55 * span_xy_m, -0.50 * span_z_m, -rot_small_rad, +rot_small_rad, -0.35 * yaw_span_rad},
+        {-0.55 * span_xy_m, +0.55 * span_xy_m, -0.50 * span_z_m, +rot_small_rad, +rot_small_rad, -0.35 * yaw_span_rad},
+        {-0.55 * span_xy_m, -0.55 * span_xy_m, +0.50 * span_z_m, -rot_small_rad, -rot_small_rad, +0.35 * yaw_span_rad},
+    };
 
-    std::vector<std::pair<int, int>> rings;
-    rings.emplace_back(0, 0); // center first
-    for (int r = 1; r <= std::max(half_steps_x, half_steps_y); ++r)
-    {
-        for (int iy = -r; iy <= r; ++iy)
-        {
-            for (int ix = -r; ix <= r; ++ix)
-            {
-                if (std::max(std::abs(ix), std::abs(iy)) != r)
-                    continue;
-                if (std::abs(ix) > half_steps_x || std::abs(iy) > half_steps_y)
-                    continue;
-                rings.emplace_back(ix, iy);
-            }
-        }
-    }
-
-    for (const auto& [ix, iy] : rings)
-    {
-        const double dx = static_cast<double>(ix) * step_x_m;
-        const double dy = static_cast<double>(iy) * step_y_m;
-        if (std::abs(dx) > x_limit || std::abs(dy) > y_limit)
-            continue;
-
-        const double rx = -static_cast<double>(iy) * kTiltPerStepRad;
-        const double ry = static_cast<double>(ix) * kTiltPerStepRad;
-        const double rz = static_cast<double>((ix + iy)) * kYawPerStepRad +
-                          static_cast<double>(ix - iy) * 0.25 * kYawPerStepRad;
-
-        Eigen::Matrix4d T_offset = Eigen::Matrix4d::Identity();
-        const Eigen::Matrix3d R_offset =
-            (Eigen::AngleAxisd(rz, Eigen::Vector3d::UnitZ()) *
-             Eigen::AngleAxisd(ry, Eigen::Vector3d::UnitY()) *
-             Eigen::AngleAxisd(rx, Eigen::Vector3d::UnitX()))
-                .toRotationMatrix();
-        T_offset.block<3, 3>(0, 0) = R_offset;
-        T_offset(0, 3) = dx;
-        T_offset(1, 3) = dy;
-        targets.push_back(MatrixToPoseVec(T_center * T_offset));
-    }
-
-    // Add a small set of center-focused attitude shots to reach 30 targets.
-    const std::array<Eigen::Vector3d, 5> extra_attitude_rpy{
-        Eigen::Vector3d( 0.14,  0.00,  0.20),
-        Eigen::Vector3d(-0.14,  0.00, -0.20),
-        Eigen::Vector3d( 0.00,  0.14,  0.16),
-        Eigen::Vector3d( 0.00, -0.14, -0.16),
-        Eigen::Vector3d( 0.12, -0.12,  0.18)};
-    for (const auto& rpy : extra_attitude_rpy)
+    targets.reserve(relative_shots.size());
+    for (const auto& shot : relative_shots)
     {
         Eigen::Matrix4d T_offset = Eigen::Matrix4d::Identity();
         const Eigen::Matrix3d R_offset =
-            (Eigen::AngleAxisd(rpy.z(), Eigen::Vector3d::UnitZ()) *
-             Eigen::AngleAxisd(rpy.y(), Eigen::Vector3d::UnitY()) *
-             Eigen::AngleAxisd(rpy.x(), Eigen::Vector3d::UnitX()))
+            (Eigen::AngleAxisd(shot.rz, Eigen::Vector3d::UnitZ()) *
+             Eigen::AngleAxisd(shot.ry, Eigen::Vector3d::UnitY()) *
+             Eigen::AngleAxisd(shot.rx, Eigen::Vector3d::UnitX()))
                 .toRotationMatrix();
         T_offset.block<3, 3>(0, 0) = R_offset;
-        targets.push_back(MatrixToPoseVec(T_center * T_offset));
+        T_offset(0, 3) = shot.dx;
+        T_offset(1, 3) = shot.dy;
+        T_offset(2, 3) = shot.dz;
+        const Eigen::VectorXd pose_target = MatrixToPoseVec(T_center * T_offset);
+        if (pose_target.size() == 6 && pose_target.allFinite())
+            targets.push_back(pose_target);
     }
 
     if (targets.empty())
@@ -1921,12 +1946,15 @@ static std::vector<Eigen::VectorXd> BuildHandEyeSamplingTargets(const Eigen::Vec
     if (static_cast<int>(targets.size()) > target_cap)
         targets.resize(static_cast<std::size_t>(target_cap));
 
-    std::cout << "[main:case 400] board(" << (safe_board_width_m * 1000.0) << "x"
-              << (safe_board_height_m * 1000.0) << "mm)"
-              << " eff_window=(" << (x_limit * 2.0 * 1000.0) << "x"
-              << (y_limit * 2.0 * 1000.0) << "mm)"
-              << " grid_step=(" << (step_x_m * 1000.0) << "," << (step_y_m * 1000.0) << "mm)"
-              << " half_steps=(" << half_steps_x << "," << half_steps_y << ")"
+    std::cout << "[main:case 400] relative_targets"
+              << " board_mm=(" << (safe_board_width_m * 1000.0)
+              << "," << (safe_board_height_m * 1000.0) << ")"
+              << " span_xy_mm=" << (span_xy_m * 1000.0)
+              << " span_z_mm=" << (span_z_m * 1000.0)
+              << " rot_small_deg=" << (rot_small_rad * 180.0 / 3.14159265358979323846)
+              << " rot_mid_deg=" << (rot_mid_rad * 180.0 / 3.14159265358979323846)
+              << " yaw_span_deg=" << (yaw_span_rad * 180.0 / 3.14159265358979323846)
+              << " yaw_extreme_deg=" << (yaw_extreme_rad * 180.0 / 3.14159265358979323846)
               << " targets=" << targets.size() << "\n";
     return targets;
 }
@@ -1975,7 +2003,7 @@ static bool WriteHandEyeManifestCsv(const HandEyeCalibrationState& calib,
             << rgb_abs.string() << "," << pose_abs << ","
             << x_mm << "," << y_mm << "," << z_mm << ","
             << w_deg << "," << p_deg << "," << r_deg << ","
-            << "case400_auto_capture\n";
+            << (calib.manual_mode ? "case400_manual_capture" : "case400_auto_capture") << "\n";
         ++valid_rows;
     }
 
@@ -2201,6 +2229,29 @@ static double ComputeImageLaplacianVariance(const cv::Mat& rgb)
     return std::numeric_limits<double>::quiet_NaN();
 }
 
+enum class HandEyeCaptureInputColorOrder
+{
+    RGB = 0,
+    BGR = 1,
+};
+
+static HandEyeCaptureInputColorOrder GetHandEyeCaptureInputColorOrder()
+{
+    std::string order = "RGB";
+    if (const char* v = std::getenv("HAND_EYE_CAPTURE_INPUT_COLOR_ORDER"); v && v[0] != '\0')
+        order = v;
+    std::transform(order.begin(), order.end(), order.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    if (order == "BGR")
+        return HandEyeCaptureInputColorOrder::BGR;
+    return HandEyeCaptureInputColorOrder::RGB;
+}
+
+static const char* HandEyeCaptureInputColorOrderName(HandEyeCaptureInputColorOrder order)
+{
+    return (order == HandEyeCaptureInputColorOrder::BGR) ? "BGR" : "RGB";
+}
+
 static bool CheckHandEyeDetectionQuality(const HandEyeDetection& det,
                                          double sharpness_lap_var,
                                          std::string* reason)
@@ -2296,11 +2347,74 @@ static std::array<double, 6> HandEyePerMoveDeltaLimitsRad()
         16.0 * kDegToRad};
 }
 
+static double HandEyeJ5CoverageToleranceRad()
+{
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const double tol_deg = std::clamp(
+        EnvDoubleOrDefault("HAND_EYE_J5_COVERAGE_TOL_DEG", 3.0), 0.0, 15.0);
+    return tol_deg * kDegToRad;
+}
+
+static bool ComputeHandEyeAcceptedJointDeltaRangeRad(const HandEyeCalibrationState& calib,
+                                                     int joint_idx,
+                                                     double* min_delta_rad,
+                                                     double* max_delta_rad,
+                                                     int* accepted_count = nullptr)
+{
+    if (min_delta_rad == nullptr || max_delta_rad == nullptr)
+        return false;
+    if (joint_idx < 0 || joint_idx >= 6)
+        return false;
+    if (calib.q_center_hw.size() != 6 || !calib.q_center_hw.allFinite())
+        return false;
+
+    double min_d = 0.0;
+    double max_d = 0.0;
+    int count = 0;
+    for (const auto& s : calib.samples)
+    {
+        if (!s.accepted)
+            continue;
+        if (s.q_hw.size() != 6 || !s.q_hw.allFinite())
+            continue;
+        const double dq = s.q_hw[joint_idx] - calib.q_center_hw[joint_idx];
+        min_d = std::min(min_d, dq);
+        max_d = std::max(max_d, dq);
+        ++count;
+    }
+    *min_delta_rad = min_d;
+    *max_delta_rad = max_d;
+    if (accepted_count)
+        *accepted_count = count;
+    return true;
+}
+
+static bool IsHandEyeJ5CoverageSatisfied(const HandEyeCalibrationState& calib,
+                                         double* min_delta_rad = nullptr,
+                                         double* max_delta_rad = nullptr)
+{
+    double min_d = 0.0;
+    double max_d = 0.0;
+    if (!ComputeHandEyeAcceptedJointDeltaRangeRad(calib, 4, &min_d, &max_d))
+        return false;
+    if (min_delta_rad)
+        *min_delta_rad = min_d;
+    if (max_delta_rad)
+        *max_delta_rad = max_d;
+    const double limit = std::max(0.0, calib.joint_delta_limit_rad[4]);
+    const double req = std::max(0.0, limit - HandEyeJ5CoverageToleranceRad());
+    return (min_d <= -req) && (max_d >= req);
+}
+
 static bool ShouldRetryHandEyeSamePose(const std::string& reject_reason)
 {
     if (reject_reason.empty())
         return true;
     // Systematic geometric rejects almost never improve by recapturing the exact same pose.
+    if (reject_reason.find("board pose solve failed") != std::string::npos)
+        return false;
+    if (reject_reason.find("duplicate accepted pose") != std::string::npos)
+        return false;
     if (reject_reason.find("reproj_rmse too high") != std::string::npos)
         return false;
     if (reject_reason.find("charuco_count too low") != std::string::npos)
@@ -2308,6 +2422,53 @@ static bool ShouldRetryHandEyeSamePose(const std::string& reject_reason)
     if (reject_reason.find("marker_count too low") != std::string::npos)
         return false;
     return true;
+}
+
+static std::string CompactHandEyeReasonForHmi(const std::string& reason)
+{
+    if (reason.empty())
+        return "质量未达标";
+    if (reason.find("board pose solve failed") != std::string::npos)
+        return "板姿态求解失败";
+    if (reason.find("marker_count too low") != std::string::npos)
+        return "标记点不足";
+    if (reason.find("charuco_count too low") != std::string::npos)
+        return "角点不足";
+    if (reason.find("reproj_rmse too high") != std::string::npos)
+        return "重投影误差大";
+    if (reason.find("reproj_rmse invalid") != std::string::npos)
+        return "重投影无效";
+    if (reason.find("sharpness invalid") != std::string::npos)
+        return "清晰度无效";
+    if (reason.find("image blur too high") != std::string::npos)
+        return "图像模糊";
+    if (reason.find("duplicate accepted pose") != std::string::npos)
+        return "位姿重复";
+    if (reason.find("capture pose drift") != std::string::npos)
+        return "拍照时位姿漂移";
+    if (reason.find("invalid q feedback") != std::string::npos)
+        return "关节反馈异常";
+    if (reason.find("fk failed") != std::string::npos)
+        return "FK失败";
+    if (reason.find("empty_image") != std::string::npos)
+        return "图像为空";
+    if (reason.find("empty_depth") != std::string::npos)
+        return "深度为空";
+    if (reason.find("save_rgb_failed") != std::string::npos)
+        return "RGB保存失败";
+    if (reason.find("save_depth_failed") != std::string::npos)
+        return "深度保存失败";
+    if (reason.find("depth_type_not_u16") != std::string::npos)
+        return "深度格式错误";
+    if (reason.find("save_pose_failed") != std::string::npos)
+        return "位姿保存失败";
+    if (reason.find("capture attempts exhausted") != std::string::npos)
+        return "采样次数耗尽";
+    if (reason.find("finalize failed") != std::string::npos)
+        return "标定求解失败";
+    if (reason.size() > 28)
+        return reason.substr(0, 28) + "...";
+    return reason;
 }
 
 static bool CheckHandEyeJointWindow(const Eigen::VectorXd& q_center_hw,
@@ -2349,7 +2510,7 @@ static void WriteHandEyeSamplesCsv(const HandEyeCalibrationState& calib)
         return;
     ofs.setf(std::ios::fixed);
     ofs.precision(9);
-    ofs << "sample_idx,accepted,image_path,pose_path,annotated_path,reproj_rmse,sharpness_lap_var,marker_count,charuco_count,reject_reason";
+    ofs << "sample_idx,accepted,capture_unix_ms,image_path,depth_path,pose_path,annotated_path,reproj_rmse,sharpness_lap_var,marker_count,charuco_count,reject_reason";
     for (int i = 0; i < 6; ++i) ofs << ",q_hw" << i;
     for (int i = 0; i < 6; ++i) ofs << ",q_model" << i;
     for (int i = 0; i < 6; ++i) ofs << ",tool_pose" << i;
@@ -2358,7 +2519,9 @@ static void WriteHandEyeSamplesCsv(const HandEyeCalibrationState& calib)
     for (const auto& s : calib.samples)
     {
         ofs << s.sample_idx << "," << (s.accepted ? 1 : 0) << ","
-            << s.image_path << "," << s.pose_path << "," << s.annotated_path << ","
+            << s.capture_unix_ms << ","
+            << s.image_path << "," << s.depth_path << ","
+            << s.pose_path << "," << s.annotated_path << ","
             << s.reproj_rmse << "," << s.sharpness_lap_var << "," << s.marker_count << "," << s.charuco_count << ",";
         std::string reject_reason = s.reject_reason;
         std::replace(reject_reason.begin(), reject_reason.end(), ',', ';');
@@ -2383,7 +2546,7 @@ static void WriteHandEyeQualityAcceptedCsv(const HandEyeCalibrationState& calib)
 
     ofs.setf(std::ios::fixed);
     ofs.precision(9);
-    ofs << "accepted_idx,sample_idx,rgb_path,pose_path,annotated_path,reproj_rmse,sharpness_lap_var,marker_count,charuco_count";
+    ofs << "accepted_idx,sample_idx,capture_unix_ms,rgb_path,depth_path,pose_path,annotated_path,reproj_rmse,sharpness_lap_var,marker_count,charuco_count";
     for (int i = 0; i < 6; ++i) ofs << ",tool_pose" << i;
     for (int i = 0; i < 6; ++i) ofs << ",q_hw" << i;
     ofs << "\n";
@@ -2395,13 +2558,17 @@ static void WriteHandEyeQualityAcceptedCsv(const HandEyeCalibrationState& calib)
             continue;
         const std::filesystem::path rgb_abs =
             s.image_path.empty() ? std::filesystem::path{} : std::filesystem::absolute(calib.out_dir / s.image_path);
+        const std::filesystem::path depth_abs =
+            s.depth_path.empty() ? std::filesystem::path{} : std::filesystem::absolute(calib.out_dir / s.depth_path);
         const std::filesystem::path pose_abs =
             s.pose_path.empty() ? std::filesystem::path{} : std::filesystem::absolute(calib.out_dir / s.pose_path);
         const std::filesystem::path ann_abs =
             s.annotated_path.empty() ? std::filesystem::path{} : std::filesystem::absolute(calib.out_dir / s.annotated_path);
 
         ofs << accepted_idx << "," << s.sample_idx << ","
-            << rgb_abs.string() << "," << pose_abs.string() << "," << ann_abs.string() << ","
+            << s.capture_unix_ms << ","
+            << rgb_abs.string() << "," << depth_abs.string() << ","
+            << pose_abs.string() << "," << ann_abs.string() << ","
             << s.reproj_rmse << "," << s.sharpness_lap_var << ","
             << s.marker_count << "," << s.charuco_count;
         for (int i = 0; i < 6; ++i) ofs << "," << s.tool_pose[i];
@@ -3068,6 +3235,8 @@ static std::thread StartUiHttpServer(int port)
                 oss << "feedback_ready=" << (g_ui_st.feedback_ready ? 1 : 0) << "\n";
                 oss << "motion_ready=" << (g_ui_st.motion_ready ? 1 : 0) << "\n";
                 oss << "e_stop_latched=" << (g_ui_st.e_stop_latched ? 1 : 0) << "\n";
+                oss << "hmi_notice_seq=" << g_ui_st.hmi_notice_seq << "\n";
+                oss << "hmi_notice=" << g_ui_st.hmi_notice << "\n";
                 oss << "ec_comm_fault_active=" << (g_ui_st.ec_comm_fault_active ? 1 : 0) << "\n";
                 oss << "ec_fault_axis=" << g_ui_st.ec_fault_axis << "\n";
                 oss << "ec_fault_cause=" << g_ui_st.ec_fault_cause << "\n";
@@ -3155,6 +3324,8 @@ static std::thread StartUiHttpServer(int port)
             oss << "\"ec_fault_hw_score\":" << g_ui_st.ec_fault_hw_score << ",";
             oss << "\"ec_fault_sw_score\":" << g_ui_st.ec_fault_sw_score << ",";
             oss << "\"ec_rt_lag_ns\":" << g_ui_st.ec_rt_lag_ns << ",";
+            oss << "\"hmi_notice_seq\":" << g_ui_st.hmi_notice_seq << ",";
+            oss << "\"hmi_notice\":\"" << JsonEscape(g_ui_st.hmi_notice) << "\",";
             if (std::isfinite(g_ui_st.jog_sigma))
                 oss << "\"jog_sigma\":" << g_ui_st.jog_sigma;
             else
@@ -3288,8 +3459,12 @@ static std::thread StartUiHttpServer(int port)
             if (RejectIfMotionNotReady(res)) return;
             if (g_handeye_active.load(std::memory_order_relaxed))
             {
-                res.status = 409;
-                res.set_content("handeye_busy\n", "text/plain");
+                g_ui_cmd.handeye_record_req.store(1, std::memory_order_relaxed);
+                g_ui_cmd.src_req.store((int)ControlSource::HMI, std::memory_order_relaxed);
+                g_ui_cmd.start_req.store(1, std::memory_order_relaxed);
+                g_ui_cmd.plc_case_value.store(400, std::memory_order_relaxed);
+                g_ui_cmd.plc_case_req.store(1, std::memory_order_relaxed);
+                res.set_content("record_queued\n", "text/plain");
                 return;
             }
             g_ui_cmd.src_req.store((int)ControlSource::HMI, std::memory_order_relaxed);
@@ -3932,6 +4107,7 @@ struct VisionRuntimeState
     bool latest_pose_valid{false};
     VisionPoseDebugMetrics latest_pose_metrics;
     VisionDepthStats last_depth_stats;
+    std::string last_pose_fail_reason{"pose not solved yet"};
     std::chrono::steady_clock::time_point last_log_time{std::chrono::steady_clock::now()};
 };
 
@@ -4083,7 +4259,8 @@ static bool TrySolveVisionPoseOnce(LuminWaveD3CRGBD* camera,
 
     constexpr int kYoloInterval = 3;
     constexpr int kPoseInterval = 2;
-    constexpr int kMaxDetections = 3;
+    constexpr int kMaxDetections = 6;
+    constexpr std::size_t kRequiredCircleCount = 3;
     constexpr int kLogIntervalMs = 500;
 
     if ((state->frame_id % kYoloInterval == 0) || state->cached_roi.empty())
@@ -4106,18 +4283,61 @@ static bool TrySolveVisionPoseOnce(LuminWaveD3CRGBD* camera,
     if (state->frame_id % kPoseInterval == 0)
     {
         state->last_depth_stats = ComputeVisionDepthStats(depth);
-        Eigen::VectorXd raw_pose = shape_recognition->Calculate_Pose_Through_Three_Circle(
-            RotationRepresentationType::fixed_angle_xyz, rgb, state->cached_roi, depth);
-        if (raw_pose.size() == 6 && raw_pose.allFinite())
+        state->latest_pose_valid = false;
+        state->latest_pose_metrics = VisionPoseDebugMetrics{};
+
+        if (state->cached_roi.size() < kRequiredCircleCount)
         {
-            state->latest_pose = SmoothVisionPose(raw_pose, state->pose_history, 8);
-            state->latest_pose_valid = true;
-            state->latest_pose_metrics = BuildVisionPoseDebugMetrics(state->latest_pose, depth, k_intrinsic, k_extrinsic);
+            state->last_pose_fail_reason =
+                "need >=3 yolo boxes, got " + std::to_string(state->cached_roi.size());
         }
         else
         {
-            state->latest_pose_valid = false;
-            state->latest_pose_metrics = VisionPoseDebugMetrics{};
+            Eigen::VectorXd raw_pose;
+            bool solved = false;
+            const std::size_t roi_count = state->cached_roi.size();
+            for (std::size_t i = 0; i + 2 < roi_count && !solved; ++i)
+            {
+                for (std::size_t j = i + 1; j + 1 < roi_count && !solved; ++j)
+                {
+                    for (std::size_t k = j + 1; k < roi_count; ++k)
+                    {
+                        std::vector<cv::Rect> roi_candidate{
+                            state->cached_roi[i], state->cached_roi[j], state->cached_roi[k]};
+                        raw_pose = shape_recognition->Calculate_Pose_Through_Three_Circle(
+                            RotationRepresentationType::fixed_angle_xyz, rgb, roi_candidate, depth);
+                        if (raw_pose.size() == 6 && raw_pose.allFinite())
+                        {
+                            solved = true;
+                            if (roi_count > kRequiredCircleCount)
+                            {
+                                std::ostringstream oss;
+                                oss << "pose from roi_combo=(" << i << "," << j << "," << k
+                                    << ")/" << roi_count;
+                                state->last_pose_fail_reason = oss.str();
+                            }
+                            else
+                            {
+                                state->last_pose_fail_reason.clear();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (solved)
+            {
+                state->latest_pose = SmoothVisionPose(raw_pose, state->pose_history, 8);
+                state->latest_pose_valid = true;
+                state->latest_pose_metrics = BuildVisionPoseDebugMetrics(
+                    state->latest_pose, depth, k_intrinsic, k_extrinsic);
+            }
+            else
+            {
+                state->last_pose_fail_reason =
+                    "pose solve failed with " + std::to_string(state->cached_roi.size()) + " yolo boxes";
+            }
         }
     }
 
@@ -4150,7 +4370,9 @@ static bool TrySolveVisionPoseOnce(LuminWaveD3CRGBD* camera,
             std::cout << std::fixed << std::setprecision(3)
                       << "[VISION] pose solve failed, yolo boxes=" << state->cached_roi.size()
                       << ", depth_valid_ratio=" << state->last_depth_stats.valid_ratio
-                      << ", depth_z_med=" << state->last_depth_stats.z_median << "m" << std::endl;
+                      << ", depth_z_med=" << state->last_depth_stats.z_median << "m"
+                      << ", reason=" << (state->last_pose_fail_reason.empty() ? "unknown" : state->last_pose_fail_reason)
+                      << std::endl;
         }
         state->last_log_time = now;
     }
@@ -4160,7 +4382,7 @@ static bool TrySolveVisionPoseOnce(LuminWaveD3CRGBD* camera,
     if (!state->latest_pose_valid)
     {
         if (reason_out)
-            *reason_out = "pose solve failed";
+            *reason_out = state->last_pose_fail_reason.empty() ? "pose solve failed" : state->last_pose_fail_reason;
         return false;
     }
 
@@ -6346,12 +6568,16 @@ int main(int argc, char** argv)
         (vision_handeye_data_dir_env && vision_handeye_data_dir_env[0] != '\0')
             ? std::filesystem::path(vision_handeye_data_dir_env)
             : std::filesystem::path("handeye_calibration/data");
+    const int case10010_recognize_times =
+        std::clamp(getenv_int_main("CASE10010_RECOGNIZE_TIMES", 3), 1, 10);
     const int case10010_vision_wait_ms =
         std::clamp(getenv_int_main("CASE10010_VISION_WAIT_MS", 4000), 200, 20000);
-    const Eigen::Vector3d case10010_offset_tool_m(
-        getenv_double_main("CASE10010_OFFSET_X_M", -0.300),
-        getenv_double_main("CASE10010_OFFSET_Y_M", 0.0),
-        getenv_double_main("CASE10010_OFFSET_Z_M", 0.500));
+    const double case10010_depth_distance_m =
+        std::clamp(getenv_double_main("CASE10010_DEPTH_DISTANCE_M", 2.0), 0.05, 5.0);
+    const double case10010_depth_sign =
+        (getenv_double_main("CASE10010_DEPTH_SIGN", -1.0) >= 0.0) ? 1.0 : -1.0;
+    const bool case10010_require_final_round_ok =
+        getenv_bool_main("CASE10010_REQUIRE_FINAL_ROUND_OK", false);
     const double case103_rot_fallback_trans_eps_m =
         std::clamp(getenv_double_main("CASE103_ROT_FALLBACK_TRANS_EPS_M", 0.002), 1e-5, 0.05);
     const double case103_rot_fallback_max_dq_rad =
@@ -6990,6 +7216,11 @@ int main(int argc, char** argv)
     for (int i = 0; i < 6; ++i)
         handeye_calib.tool_to_camera_pose_xyzrpy[i] = vision_default_tool_to_camera_pose[i];
     auto handeye_last_preview = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    auto publish_hmi_notice = [&](const std::string& msg) {
+        std::lock_guard<std::mutex> lk(g_ui_st.m);
+        g_ui_st.hmi_notice = msg;
+        g_ui_st.hmi_notice_seq += 1;
+    };
     auto reset_handeye_calibration = [&]() {
         g_handeye_active.store(false, std::memory_order_relaxed);
         if (handeye_calib.speed_override_active)
@@ -7097,6 +7328,9 @@ int main(int argc, char** argv)
 
         HandEyeSampleRecord rec;
         rec.sample_idx = sample_idx;
+        rec.capture_unix_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
         rec.q_hw = q_meas;
         rec.q_model = Eigen::VectorXd::Zero(6);
         if (q_meas.size() == 6 && q_meas.allFinite())
@@ -7119,14 +7353,16 @@ int main(int argc, char** argv)
         stem_ss << "sample_" << std::setw(3) << std::setfill('0') << sample_idx;
         const std::string stem = stem_ss.str();
         const std::filesystem::path raw_path = handeye_calib.out_dir / "rgb" / ("rgb_" + stem + ".png");
+        const std::filesystem::path depth_raw_path = handeye_calib.out_dir / "depth" / ("depth_" + stem + ".png");
         const std::filesystem::path pose_path = handeye_calib.out_dir / "pose" / ("pose_" + stem + ".csv");
         rec.image_path = (std::filesystem::path("rgb") / ("rgb_" + stem + ".png")).string();
+        rec.depth_path = (std::filesystem::path("depth") / ("depth_" + stem + ".png")).string();
         rec.pose_path = (std::filesystem::path("pose") / ("pose_" + stem + ".csv")).string();
         rec.annotated_path.clear();
 
-        if (rgb_image.empty())
+        if (rgb_image.empty() || depth_image.empty())
         {
-            rec.reject_reason = "empty_image";
+            rec.reject_reason = rgb_image.empty() ? "empty_image" : "empty_depth";
             rec.accepted = false;
             handeye_calib.samples.push_back(rec);
             WriteHandEyeSamplesCsv(handeye_calib);
@@ -7200,14 +7436,20 @@ int main(int argc, char** argv)
             }
         }
 
-        // OpenCV image codecs expect BGR input for correct on-disk color interpretation.
-        // Keep runtime pipeline RGB, convert only at encode/write boundary.
-        cv::Mat raw_bgr;
-        cv::cvtColor(rgb_image, raw_bgr, cv::COLOR_RGB2BGR);
-        const bool image_ok = cv::imwrite(raw_path.string(), raw_bgr);
+        const HandEyeCaptureInputColorOrder capture_color_order = GetHandEyeCaptureInputColorOrder();
+        const bool input_is_bgr = (capture_color_order == HandEyeCaptureInputColorOrder::BGR);
+        cv::Mat raw_to_save = rgb_image;
+        if (rgb_image.channels() == 3 && !input_is_bgr)
+        {
+            // OpenCV encoders expect BGR layout for natural colors on disk.
+            cv::cvtColor(rgb_image, raw_to_save, cv::COLOR_RGB2BGR);
+        }
+        const bool image_ok = cv::imwrite(raw_path.string(), raw_to_save);
+        const bool depth_ok = (depth_image.type() == CV_16UC1) &&
+                              cv::imwrite(depth_raw_path.string(), depth_image);
         const bool pose_ok = WriteHandEyePoseSnapshot(pose_path, q_meas, tool_pose_now);
         HandEyeDetection det;
-        if (image_ok && pose_ok && capture_sync_ok &&
+        if (pose_ok && capture_sync_ok &&
             handeye_calib.dictionary && handeye_calib.board)
         {
             const auto intr = handeye_calib.camera->GetOutputIntrinsics();
@@ -7230,7 +7472,22 @@ int main(int argc, char** argv)
             quality_ok = false;
             quality_reason = capture_sync_reason;
         }
-        rec.reject_reason = quality_ok ? std::string{} : quality_reason;
+        if (!image_ok)
+        {
+            rec.reject_reason = "save_rgb_failed";
+        }
+        else if (!depth_ok)
+        {
+            rec.reject_reason = (depth_image.type() == CV_16UC1) ? "save_depth_failed" : "depth_type_not_u16";
+        }
+        else if (!pose_ok)
+        {
+            rec.reject_reason = "save_pose_failed";
+        }
+        else
+        {
+            rec.reject_reason = quality_ok ? std::string{} : quality_reason;
+        }
 
         cv::Mat annotated = det.annotated.empty() ? rgb_image.clone() : det.annotated.clone();
         {
@@ -7250,23 +7507,26 @@ int main(int argc, char** argv)
         }
         const std::filesystem::path annotated_path =
             handeye_calib.out_dir / "rgb" / ("annotated_" + stem + ".png");
-        cv::Mat annotated_bgr;
-        cv::cvtColor(annotated, annotated_bgr, cv::COLOR_RGB2BGR);
-        if (cv::imwrite(annotated_path.string(), annotated_bgr))
+        cv::Mat annotated_to_save = annotated;
+        if (annotated.channels() == 3 && !input_is_bgr)
+        {
+            cv::cvtColor(annotated, annotated_to_save, cv::COLOR_RGB2BGR);
+        }
+        if (cv::imwrite(annotated_path.string(), annotated_to_save))
         {
             rec.annotated_path = (std::filesystem::path("rgb") / ("annotated_" + stem + ".png")).string();
         }
 
         bool duplicate_pose = false;
         std::string duplicate_reason;
-        if (image_ok && pose_ok && capture_sync_ok && quality_ok)
+        if (image_ok && depth_ok && pose_ok && capture_sync_ok && quality_ok)
         {
             duplicate_pose = is_duplicate_accepted_pose(q_meas, tool_pose_now, &duplicate_reason);
             if (duplicate_pose)
                 rec.reject_reason = duplicate_reason.empty() ? "duplicate accepted pose" : duplicate_reason;
         }
 
-        rec.accepted = image_ok && pose_ok && capture_sync_ok && quality_ok && !duplicate_pose;
+        rec.accepted = image_ok && depth_ok && pose_ok && capture_sync_ok && quality_ok && !duplicate_pose;
         if (rec.accepted)
             handeye_calib.accepted_samples += 1;
         handeye_calib.samples.push_back(rec);
@@ -7279,9 +7539,11 @@ int main(int argc, char** argv)
                   << " rmse=" << rec.reproj_rmse
                   << " sharp=" << rec.sharpness_lap_var
                   << (rec.reject_reason.empty() ? "" : (" reject=" + rec.reject_reason))
+                  << " color_in=" << HandEyeCaptureInputColorOrderName(capture_color_order)
                   << " q_hw=" << q_meas.transpose()
                   << " tcp_pose=" << tool_pose_now.transpose()
                   << " image=" << raw_path
+                  << " depth=" << depth_raw_path
                   << " pose=" << pose_path << "\n";
         if (!rec.accepted && quality_reason_out)
             *quality_reason_out = rec.reject_reason.empty() ? "quality_rejected" : rec.reject_reason;
@@ -8177,10 +8439,17 @@ int main(int argc, char** argv)
             mode = 0;
         update_hmi_preview_stream(src, mode);
         const bool handeye_record_req = (g_ui_cmd.handeye_record_req.exchange(0, std::memory_order_relaxed) == 1);
-        if (handeye_record_req && !estop_latched && !handeye_calib.active)
+        if (handeye_record_req && !estop_latched)
         {
-            std::lock_guard<std::mutex> lk(g_ui_st.m);
-            g_ui_st.last_errno = -4004;
+            if (handeye_calib.active && handeye_calib.manual_mode)
+            {
+                handeye_calib.manual_capture_pending = true;
+            }
+            else if (!handeye_calib.active)
+            {
+                std::lock_guard<std::mutex> lk(g_ui_st.m);
+                g_ui_st.last_errno = -4004;
+            }
         }
 
         // ---- HMI direct commands (MoveJ/MoveL) ----
@@ -9154,33 +9423,77 @@ int main(int argc, char** argv)
                     }
                 }
 
-                bool vision_ok = false;
-                std::string vision_reason = "vision_not_ready";
+                // Each case10010 call should start from fresh perception state to avoid stale pose/ROI reuse.
+                vision_state = VisionRuntimeState{};
+                bool final_round_ok = false;
+                bool any_round_ok = false;
+                std::string final_round_reason = "vision_not_ready";
                 Eigen::VectorXd object_pose_tool = Eigen::VectorXd::Zero(6);
-                const auto vision_deadline =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(case10010_vision_wait_ms);
-                while (std::chrono::steady_clock::now() < vision_deadline && !g_stop_requested.load())
+                int success_rounds = 0;
+                int last_success_round = -1;
+                for (int recog_round = 0; recog_round < case10010_recognize_times; ++recog_round)
                 {
-                    if (vision_camera && vision_detector &&
-                        TrySolveVisionPoseOnce(vision_camera.get(),
-                                               vision_detector.get(),
-                                               shape_recognition.get(),
-                                               vision_intrinsic,
-                                               vision_extrinsic_runtime,
-                                               &vision_state,
-                                               &object_pose_tool,
-                                               &vision_reason))
+                    bool round_ok = false;
+                    std::string round_reason = "vision_not_ready";
+                    Eigen::VectorXd round_pose_tool = Eigen::VectorXd::Zero(6);
+                    const auto vision_deadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(case10010_vision_wait_ms);
+                    while (std::chrono::steady_clock::now() < vision_deadline && !g_stop_requested.load())
                     {
-                        vision_ok = true;
-                        break;
+                        if (vision_camera && vision_detector &&
+                            TrySolveVisionPoseOnce(vision_camera.get(),
+                                                   vision_detector.get(),
+                                                   shape_recognition.get(),
+                                                   vision_intrinsic,
+                                                   vision_extrinsic_runtime,
+                                                   &vision_state,
+                                                   &round_pose_tool,
+                                                   &round_reason))
+                        {
+                            round_ok = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+                    final_round_ok = round_ok &&
+                                     round_pose_tool.size() == 6 &&
+                                     round_pose_tool.allFinite();
+                    const bool current_round_ok = final_round_ok;
+                    final_round_reason = round_reason;
+                    if (current_round_ok)
+                    {
+                        any_round_ok = true;
+                        ++success_rounds;
+                        last_success_round = recog_round + 1;
+                        object_pose_tool = round_pose_tool;
+                        recognise_pose_cache = round_pose_tool;
+                        Vision_Result_pose = round_pose_tool;
+                        recognise_pose_valid = true;
+                        Eigen::Matrix<double, 6, 1> pose6 = round_pose_tool.head<6>();
+                        g_recognise_pose_pub.publish(pose6);
+                        std::cout << "[main:case 10010] recognize_round="
+                                  << (recog_round + 1) << "/" << case10010_recognize_times
+                                  << " ok=1 pose_tool=" << round_pose_tool.transpose() << "\n";
+                    }
+                    else
+                    {
+                        std::cout << "[main:case 10010] recognize_round="
+                                  << (recog_round + 1) << "/" << case10010_recognize_times
+                                  << " ok=0 reason="
+                                  << (round_reason.empty() ? "no_valid_pose" : round_reason) << "\n";
+                    }
                 }
 
-                if (!vision_ok || object_pose_tool.size() != 6 || !object_pose_tool.allFinite())
+                const bool pose_ready =
+                    case10010_require_final_round_ok ? final_round_ok : any_round_ok;
+                if (!pose_ready || object_pose_tool.size() != 6 || !object_pose_tool.allFinite())
                 {
                     std::cerr << "[main:case 10010] vision_failed reason="
-                              << (vision_reason.empty() ? "no_valid_pose" : vision_reason)
+                              << (final_round_reason.empty() ? "no_valid_pose" : final_round_reason)
+                              << " rounds=" << case10010_recognize_times
+                              << " success_rounds=" << success_rounds
+                              << " policy=" << (case10010_require_final_round_ok ? "final_round" : "any_round")
                               << " wait_ms=" << case10010_vision_wait_ms << "\n";
                     std::cout << "[main:auto_chain] case10010 vision_failed -> 0\n";
                     chained_case_override = 0;
@@ -9193,21 +9506,32 @@ int main(int argc, char** argv)
                     }
                     break;
                 }
+                std::cout << "[main:case 10010] selected_pose_round=" << last_success_round
+                          << " success_rounds=" << success_rounds
+                          << " policy=" << (case10010_require_final_round_ok ? "final_round" : "any_round")
+                          << "\n";
 
-                recognise_pose_cache = object_pose_tool;
-                Vision_Result_pose = object_pose_tool;
-                recognise_pose_valid = true;
-                {
-                    Eigen::Matrix<double, 6, 1> pose6 = object_pose_tool.head<6>();
-                    g_recognise_pose_pub.publish(pose6);
-                }
-
-                const Eigen::Vector3d target_pos_tool =
-                    object_pose_tool.head<3>() + case10010_offset_tool_m;
                 const Eigen::Matrix4d T_now = PoseVecToMatrix(pose);
-                Eigen::Matrix4d T_delta_tool = Eigen::Matrix4d::Identity();
-                T_delta_tool.block<3, 1>(0, 3) = target_pos_tool;
-                const Eigen::Matrix4d T_target = T_now * T_delta_tool;
+                const Eigen::Matrix4d T_object_tool = PoseVecToMatrix(object_pose_tool);
+                const Eigen::Matrix4d T_object_base = T_now * T_object_tool;
+                Eigen::Vector3d depth_dir_base = T_object_base.block<3, 1>(0, 2);
+                if (!depth_dir_base.allFinite() || depth_dir_base.norm() < 1e-9)
+                {
+                    std::cerr << "[main:case 10010] invalid depth_dir_base from object pose\n";
+                    begin_motion_tracking(mode, false, std::chrono::milliseconds(300));
+                    if (src == ControlSource::HMI)
+                    {
+                        std::lock_guard<std::mutex> lk(g_ui_st.m);
+                        g_ui_st.last_errno = -2202;
+                    }
+                    break;
+                }
+                depth_dir_base.normalize();
+                Eigen::Matrix4d T_target = Eigen::Matrix4d::Identity();
+                T_target.block<3, 3>(0, 0) = T_object_base.block<3, 3>(0, 0);
+                T_target.block<3, 1>(0, 3) =
+                    T_object_base.block<3, 1>(0, 3) +
+                    (case10010_depth_sign * case10010_depth_distance_m) * depth_dir_base;
                 const Eigen::VectorXd pose_target_req = MatrixToPoseVec(T_target);
                 if (pose_target_req.size() != 6 || !pose_target_req.allFinite())
                 {
@@ -9237,7 +9561,9 @@ int main(int argc, char** argv)
 
                 p_Target = pose_target_req;
                 std::cout << "[main:case 10010] vision_pose_tool=" << object_pose_tool.transpose()
-                          << " offset_tool=" << case10010_offset_tool_m.transpose()
+                          << " recog_rounds=" << case10010_recognize_times
+                          << " depth_distance_m=" << case10010_depth_distance_m
+                          << " depth_sign=" << case10010_depth_sign
                           << " pose_target_req=" << pose_target_req.transpose()
                           << " enqueue_ok=" << enqueue_ok
                           << " plan_total_s=" << planned_total_s
@@ -9495,7 +9821,6 @@ int main(int argc, char** argv)
             }
             case 400:
             {
-                ctx.arm->Stop_Motion();
                 q_current = ec.Get_Joint_Angle();
                 if (q_current.size() != 6 || !q_current.allFinite())
                 {
@@ -9503,65 +9828,113 @@ int main(int argc, char** argv)
                     begin_motion_tracking(mode, false, std::chrono::seconds(1));
                     break;
                 }
-                ctx.arm->SyncToFeedbackIdle(q_current, true);
-                (void)try_compute_tool_pose(q_current, &pose, "case400_pose");
-
-                reset_handeye_calibration();
-                handeye_calib.active = true;
-                g_handeye_active.store(true, std::memory_order_relaxed);
-                handeye_calib.speed_pct_before = std::clamp(hmi_speed_pct_cached, kSpeedPctHardMin, 100);
-                handeye_calib.speed_override_active = true;
-                apply_hmi_speed_pct(kHandEyeAutoSpeedPct); // Hand-eye sampling motion runs at 5% rated speed.
-                handeye_calib.phase = HandEyeCalibrationState::Phase::PlanTarget;
-                hmi_preview_camera.reset();
-                handeye_calib.out_dir = std::filesystem::path("handeye_calibration/data") / MakeTimestampedStem("case400_auto_dataset");
-                std::error_code ec_fs;
-                std::filesystem::create_directories(handeye_calib.out_dir, ec_fs);
-                std::filesystem::create_directories(handeye_calib.out_dir / "rgb", ec_fs);
-                std::filesystem::create_directories(handeye_calib.out_dir / "pose", ec_fs);
-                if (ec_fs)
+                const bool busy_case400 = ctx.arm->Is_Motion_Active() || ctx.arm->Has_Pending_Motion();
+                if (busy_case400)
                 {
-                    handeye_calib.fail_reason = "failed to create output directories";
-                    handeye_calib.active = false;
-                    if (handeye_calib.speed_override_active)
+                    std::cout << "[main:case 400] busy_hard_reject active="
+                              << (ctx.arm->Is_Motion_Active() ? 1 : 0)
+                              << " pending=" << (ctx.arm->Has_Pending_Motion() ? 1 : 0)
+                              << "\n";
+                    begin_motion_tracking(mode, false, std::chrono::milliseconds(120));
                     {
-                        apply_hmi_speed_pct(handeye_calib.speed_pct_before);
-                        handeye_calib.speed_override_active = false;
+                        std::lock_guard<std::mutex> lk(g_ui_st.m);
+                        g_ui_st.last_errno = -2205;
                     }
-                    std::lock_guard<std::mutex> lk(g_ui_st.m);
-                    g_ui_st.last_errno = -4006;
+                    break;
+                }
+                ctx.arm->SyncToFeedbackIdle(q_current, false);
+                if (!try_compute_tool_pose(q_current, &pose, "case400_pose"))
+                {
+                    std::cerr << "[main:case 400] fk failed at start.\n";
+                    begin_motion_tracking(mode, false, std::chrono::seconds(1));
+                    {
+                        std::lock_guard<std::mutex> lk(g_ui_st.m);
+                        g_ui_st.last_errno = -4013;
+                    }
+                    break;
+                }
+
+                if (handeye_calib.active)
+                {
+                    handeye_calib.manual_mode = true;
+                    handeye_calib.manual_capture_pending = true;
+                    std::cout << "[main:case 400] manual capture queued accepted="
+                              << handeye_calib.accepted_samples << "/" << kHandEyeRequiredSamples
+                              << " attempts=" << handeye_calib.total_capture_attempts << "\n";
+                    publish_hmi_notice(
+                        "case400 拍照请求已接收，正在采样...");
+                    {
+                        std::lock_guard<std::mutex> lk(g_ui_st.m);
+                        g_ui_st.last_errno = 0;
+                    }
                     last_mode = mode;
                     break;
                 }
-                handeye_calib.camera = std::make_unique<LuminWaveD3CRGBD>();
-                handeye_calib.camera->StartStream();
+
+                reset_handeye_calibration();
+                handeye_calib.active = true;
+                handeye_calib.manual_mode = true;
+                handeye_calib.manual_capture_pending = true;
+                g_handeye_active.store(true, std::memory_order_relaxed);
+                handeye_calib.phase = HandEyeCalibrationState::Phase::CaptureSample;
+                hmi_preview_camera.reset();
+                handeye_calib.out_dir = std::filesystem::path("handeye_calibration/data") / MakeTimestampedStem("case400_manual_dataset");
+
+                auto fail_case400_init = [&](const std::string& reason, int err_code) {
+                    handeye_calib.fail_reason = reason;
+                    handeye_calib.phase = HandEyeCalibrationState::Phase::Failed;
+                    handeye_calib.active = false;
+                    g_handeye_active.store(false, std::memory_order_relaxed);
+                    if (handeye_calib.camera)
+                    {
+                        try { handeye_calib.camera->StopStream(); } catch (...) {}
+                        handeye_calib.camera.reset();
+                    }
+                    std::cerr << "[main:case 400] init failed: " << reason << "\n";
+                    publish_hmi_notice("case400 FAIL: " + CompactHandEyeReasonForHmi(reason));
+                    std::lock_guard<std::mutex> lk(g_ui_st.m);
+                    g_ui_st.last_errno = err_code;
+                };
+
+                std::error_code ec_fs;
+                std::filesystem::create_directories(handeye_calib.out_dir, ec_fs);
+                std::filesystem::create_directories(handeye_calib.out_dir / "rgb", ec_fs);
+                std::filesystem::create_directories(handeye_calib.out_dir / "depth", ec_fs);
+                std::filesystem::create_directories(handeye_calib.out_dir / "pose", ec_fs);
+                if (ec_fs)
+                {
+                    fail_case400_init("failed to create output directories", -4006);
+                    last_mode = mode;
+                    break;
+                }
+
+                try
+                {
+                    handeye_calib.camera = std::make_unique<LuminWaveD3CRGBD>();
+                    handeye_calib.camera->StartStream();
+                }
+                catch (const std::exception& e)
+                {
+                    fail_case400_init(std::string("TOF camera init exception: ") + e.what(), -4007);
+                    last_mode = mode;
+                    break;
+                }
+                catch (...)
+                {
+                    fail_case400_init("TOF camera init unknown exception", -4007);
+                    last_mode = mode;
+                    break;
+                }
+
                 handeye_calib.dictionary = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50);
                 handeye_calib.board_squares_x = std::clamp(
                     getenv_int_main("HAND_EYE_BOARD_SQUARES_X", kHandEyeBoardSquaresXDefault), 3, 20);
                 handeye_calib.board_squares_y = std::clamp(
                     getenv_int_main("HAND_EYE_BOARD_SQUARES_Y", kHandEyeBoardSquaresYDefault), 3, 20);
-                handeye_calib.board_square_size_m = std::clamp(
-                    getenv_double_main("HAND_EYE_BOARD_SQUARE_M", kHandEyeBoardSquareSizeMDefault), 0.005, 0.200);
-                const double marker_nominal_m =
+                // Fixed physical board: black square side length = 47 mm.
+                handeye_calib.board_square_size_m = kHandEyeBoardSquareSizeMDefault;
+                handeye_calib.board_marker_size_m =
                     handeye_calib.board_square_size_m * kHandEyeBoardMarkerToSquareRatioDefault;
-                const double marker_env_m = getenv_double_main("HAND_EYE_BOARD_MARKER_M", marker_nominal_m);
-                handeye_calib.board_marker_size_m = std::clamp(
-                    marker_env_m,
-                    0.001,
-                    handeye_calib.board_square_size_m - 1e-4);
-                const double marker_delta_mm =
-                    std::abs(handeye_calib.board_marker_size_m - marker_nominal_m) * 1000.0;
-                if (marker_delta_mm > 0.5)
-                {
-                    std::cout << "[main:case 400] marker size override differs from physical board (42/58): requested_mm="
-                              << (handeye_calib.board_marker_size_m * 1000.0)
-                              << " nominal_mm=" << (marker_nominal_m * 1000.0)
-                              << " -> use_nominal\n";
-                    handeye_calib.board_marker_size_m = std::clamp(
-                        marker_nominal_m,
-                        0.001,
-                        handeye_calib.board_square_size_m - 1e-4);
-                }
 
                 handeye_calib.board = cv::aruco::CharucoBoard::create(
                     handeye_calib.board_squares_x,
@@ -9571,49 +9944,28 @@ int main(int argc, char** argv)
                     handeye_calib.dictionary);
                 if (!handeye_calib.dictionary || !handeye_calib.board)
                 {
-                    handeye_calib.fail_reason = "failed to create charuco board";
-                    handeye_calib.phase = HandEyeCalibrationState::Phase::Failed;
-                    handeye_calib.active = false;
-                    if (handeye_calib.speed_override_active)
-                    {
-                        apply_hmi_speed_pct(handeye_calib.speed_pct_before);
-                        handeye_calib.speed_override_active = false;
-                    }
-                    std::lock_guard<std::mutex> lk(g_ui_st.m);
-                    g_ui_st.last_errno = -4009;
+                    fail_case400_init("failed to create charuco board", -4009);
                     last_mode = mode;
                     break;
                 }
                 SaveHandEyeBoardTemplate(handeye_calib.out_dir, handeye_calib.board);
-                const double board_width_m =
-                    static_cast<double>(handeye_calib.board_squares_x) * handeye_calib.board_square_size_m;
-                const double board_height_m =
-                    static_cast<double>(handeye_calib.board_squares_y) * handeye_calib.board_square_size_m;
-                handeye_calib.targets = BuildHandEyeSamplingTargets(pose, board_width_m, board_height_m);
+                handeye_calib.targets.clear();
+                handeye_calib.target_reject_streak.clear();
                 handeye_calib.samples.clear();
                 handeye_calib.next_target_idx = 0;
                 handeye_calib.accepted_samples = 0;
+                handeye_calib.active_target_idx = -1;
                 handeye_calib.q_center_hw = q_current;
                 handeye_calib.pose_center = pose;
                 handeye_calib.joint_delta_limit_rad = HandEyeJointDeltaLimitsRad();
                 handeye_calib.total_capture_attempts = 0;
                 handeye_calib.capture_retry_same_pose = 0;
-                handeye_calib.max_capture_retry_same_pose = std::clamp(
-                    EnvIntOrDefault("HAND_EYE_MAX_RETRY_SAME_POSE", 2), 0, 8);
-                const int target_count = std::max(1, static_cast<int>(handeye_calib.targets.size()));
-                const int default_max_capture_attempts =
-                    std::max(180, target_count * 4);
                 handeye_calib.max_capture_attempts = std::clamp(
-                    EnvIntOrDefault("HAND_EYE_MAX_CAPTURE_ATTEMPTS", default_max_capture_attempts),
-                    std::max(kHandEyeRequiredSamples, target_count),
-                    2000);
-                const int default_max_accepted_samples = std::max(
-                    kHandEyeRequiredSamples + 10,
-                    std::min(target_count, kHandEyeRequiredSamples * 2));
-                handeye_calib.max_accepted_samples = std::clamp(
-                    EnvIntOrDefault("HAND_EYE_MAX_ACCEPTED_SAMPLES", default_max_accepted_samples),
+                    EnvIntOrDefault("HAND_EYE_MAX_CAPTURE_ATTEMPTS", 800),
                     kHandEyeRequiredSamples,
-                    400);
+                    5000);
+                handeye_calib.max_capture_retry_same_pose = 0;
+                handeye_calib.max_accepted_samples = std::max(kHandEyeRequiredSamples, 120);
                 handeye_calib.require_more_samples_after_quality_fail = false;
                 handeye_calib.finalize_quality_retry_count = 0;
                 handeye_calib.settle_ok_consec = 0;
@@ -9624,19 +9976,18 @@ int main(int argc, char** argv)
                 (void)WriteHandEyeManifestCsv(handeye_calib, &manifest_error, 0);
 
                 std::cout << "[main:case 400] output_dir=" << handeye_calib.out_dir
-                          << " mode=auto_calibration"
-                          << " speed_pct=" << kHandEyeAutoSpeedPct
-                          << " capture_delay_s=10"
+                          << " mode=manual_capture"
+                          << " required_samples=" << kHandEyeRequiredSamples
+                          << " camera=TOF(LuminWave D3C)"
+                          << " sdk=include/sensor/camera/luminwave"
                           << " board=" << handeye_calib.board_squares_x << "x" << handeye_calib.board_squares_y
                           << " square_mm=" << (handeye_calib.board_square_size_m * 1000.0)
                           << " marker_mm=" << (handeye_calib.board_marker_size_m * 1000.0)
                           << " rgb_dir=" << (handeye_calib.out_dir / "rgb")
+                          << " depth_dir=" << (handeye_calib.out_dir / "depth")
                           << " pose_dir=" << (handeye_calib.out_dir / "pose")
                           << " manifest=" << (handeye_calib.out_dir / "manifest.csv")
-                          << " targets=" << handeye_calib.targets.size()
                           << " max_capture_attempts=" << handeye_calib.max_capture_attempts
-                          << " max_accepted_samples=" << handeye_calib.max_accepted_samples
-                          << " max_retry_same_pose=" << handeye_calib.max_capture_retry_same_pose
                           << "\n";
                 const auto& quality_gate = GetHandEyeDetectionQualityGate();
                 std::cout << "[main:case 400] detection_quality_gate"
@@ -9653,6 +10004,8 @@ int main(int argc, char** argv)
                     EnvIntOrDefault("HAND_EYE_CAPTURE_FLUSH_FRAMES", 2), 0, 8);
                 const int capture_flush_interval_ms = std::clamp(
                     EnvIntOrDefault("HAND_EYE_CAPTURE_FLUSH_INTERVAL_MS", 35), 0, 200);
+                const HandEyeCaptureInputColorOrder capture_input_color_order =
+                    GetHandEyeCaptureInputColorOrder();
                 const double capture_sync_q_inf_tol_rad = std::clamp(
                     getenv_double_main("HAND_EYE_CAPTURE_SYNC_Q_INF_RAD", 0.003), 0.0001, 0.05);
                 const double capture_sync_pos_tol_m = std::clamp(
@@ -9662,9 +10015,14 @@ int main(int argc, char** argv)
                 std::cout << "[main:case 400] capture_sync_gate"
                           << " flush_frames=" << capture_flush_frames
                           << " flush_interval_ms=" << capture_flush_interval_ms
+                          << " color_order=" << HandEyeCaptureInputColorOrderName(capture_input_color_order)
                           << " q_inf<=" << capture_sync_q_inf_tol_rad
                           << " dpos_m<=" << capture_sync_pos_tol_m
                           << " drot_rad<=" << capture_sync_rot_tol_rad
+                          << "\n";
+                std::cout << "[main:case 400][manual] profile=operator_capture"
+                          << " required_samples=" << kHandEyeRequiredSamples
+                          << " fixed_color_order=" << HandEyeCaptureInputColorOrderName(capture_input_color_order)
                           << "\n";
                 const bool final_gate_enable = (EnvIntOrDefault("HAND_EYE_FINAL_GATE_ENABLE", 1) != 0);
                 const double final_gate_max_t_mm = std::clamp(
@@ -9682,17 +10040,32 @@ int main(int argc, char** argv)
                           << " min_inliers=" << final_gate_min_inliers
                           << " max_outlier_ratio=" << final_gate_max_outlier_ratio
                           << "\n";
-                std::cout << "[main:case 400] joint window(rad):"
-                          << " J1±" << handeye_calib.joint_delta_limit_rad[0]
-                          << " J2±" << handeye_calib.joint_delta_limit_rad[1]
-                          << " J3±" << handeye_calib.joint_delta_limit_rad[2]
-                          << " J4±" << handeye_calib.joint_delta_limit_rad[3]
-                          << " J5±" << handeye_calib.joint_delta_limit_rad[4]
-                          << " J6±" << handeye_calib.joint_delta_limit_rad[5] << "\n";
+                {
+                    cv::Mat rgb_probe;
+                    cv::Mat depth_probe;
+                    handeye_calib.camera->Get_Image(rgb_probe, depth_probe);
+                    const auto intr = handeye_calib.camera->GetOutputIntrinsics();
+                    std::cout << "[main:case 400] tof_intrinsics_valid=" << (intr.valid ? 1 : 0)
+                              << " fx=" << intr.fx
+                              << " fy=" << intr.fy
+                              << " cx=" << intr.cx
+                              << " cy=" << intr.cy
+                              << " k1=" << intr.k1
+                              << " k2=" << intr.k2
+                              << " p1=" << intr.p1
+                              << " p2=" << intr.p2
+                              << " k3=" << intr.k3
+                              << " frame_size=" << intr.width << "x" << intr.height
+                              << " crop=(" << intr.crop.x << "," << intr.crop.y
+                              << "," << intr.crop.width << "," << intr.crop.height << ")\n";
+                }
                 {
                     std::lock_guard<std::mutex> lk(g_ui_st.m);
                     g_ui_st.last_errno = 0;
                 }
+                publish_hmi_notice("case400 已启动：手动移动机器人后点击“视觉标定”拍照，当前 0/" +
+                                   std::to_string(kHandEyeRequiredSamples) +
+                                   "（本次已触发第1次拍照）");
 
                 last_mode = mode;
                 break;
@@ -10024,6 +10397,7 @@ int main(int argc, char** argv)
                         handeye_calib.camera.reset();
                     }
                     std::cerr << "[main:case 400] failed: " << reason << std::endl;
+                    publish_hmi_notice("case400 FAIL: " + CompactHandEyeReasonForHmi(reason));
                     std::lock_guard<std::mutex> lk(g_ui_st.m);
                     g_ui_st.last_errno = err_code;
                 };
@@ -10046,27 +10420,227 @@ int main(int argc, char** argv)
                     }
                 }
 
+                if (handeye_calib.manual_mode)
+                {
+                    if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples &&
+                        handeye_calib.phase != HandEyeCalibrationState::Phase::Finalize)
+                    {
+                        handeye_calib.phase = HandEyeCalibrationState::Phase::Finalize;
+                    }
+
+                    if (handeye_calib.phase == HandEyeCalibrationState::Phase::Finalize)
+                    {
+                        std::array<double, 6> tool_to_camera_pose{};
+                        std::string calib_error;
+                        const bool ok = FinalizeHandEyeCalibration(handeye_calib, &tool_to_camera_pose, &calib_error);
+                        if (!ok)
+                        {
+                            fail_case400("finalize failed: " + calib_error, -4012);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                            continue;
+                        }
+
+                        handeye_calib.tool_to_camera_pose_xyzrpy = tool_to_camera_pose;
+                        handeye_calib.finalized = true;
+                        handeye_calib.phase = HandEyeCalibrationState::Phase::Done;
+                        handeye_calib.active = false;
+                        g_handeye_active.store(false, std::memory_order_relaxed);
+                        if (handeye_calib.speed_override_active)
+                        {
+                            apply_hmi_speed_pct(handeye_calib.speed_pct_before);
+                            handeye_calib.speed_override_active = false;
+                        }
+
+                        Eigen::VectorXd pose_tool_to_cam(6);
+                        for (int i = 0; i < 6; ++i)
+                            pose_tool_to_cam[i] = tool_to_camera_pose[i];
+                        const Eigen::Matrix4d T_tool_to_camera_new = PoseVecToMatrix(pose_tool_to_cam);
+                        const Eigen::Matrix4d T_camera_to_tool_new = T_tool_to_camera_new.inverse();
+                        const HandEyeConsistencyMetrics calib_metrics =
+                            EvaluateHandEyeConsistency(handeye_calib.samples, T_camera_to_tool_new);
+                        const bool pass_quality_gate =
+                            calib_metrics.valid &&
+                            calib_metrics.accepted_samples >= kHandEyeRequiredSamples &&
+                            calib_metrics.translation_rmse_mm <= vision_handeye_max_translation_rmse_mm &&
+                            calib_metrics.rotation_rmse_deg <= vision_handeye_max_rotation_rmse_deg;
+                        if (pass_quality_gate || vision_handeye_force_apply)
+                        {
+                            vision_extrinsic_runtime = T_tool_to_camera_new;
+                            shape_recognition = std::make_unique<ShapeRecognition>(
+                                vision_intrinsic, vision_extrinsic_runtime, 4.5, 0.55);
+                            vision_state = VisionRuntimeState{};
+                            recognise_pose_valid = false;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(g_ui_st.m);
+                            g_ui_st.last_errno = 0;
+                        }
+                        std::cout << "[main:case 400] calibration success: accepted_samples="
+                                  << handeye_calib.accepted_samples
+                                  << " output_dir=" << handeye_calib.out_dir
+                                  << " tool_to_camera_pose=" << pose_tool_to_cam.transpose()
+                                  << " quality(t_mm,r_deg)=("
+                                  << calib_metrics.translation_rmse_mm << ","
+                                  << calib_metrics.rotation_rmse_deg << ")"
+                                  << " gate=(<= " << vision_handeye_max_translation_rmse_mm
+                                  << " mm, <= " << vision_handeye_max_rotation_rmse_deg << " deg)"
+                                  << " applied=" << ((pass_quality_gate || vision_handeye_force_apply) ? 1 : 0)
+                                  << " force_apply=" << (vision_handeye_force_apply ? 1 : 0)
+                                  << "\n";
+                        if (!(pass_quality_gate || vision_handeye_force_apply))
+                        {
+                            std::cout << "[main:case 400] calibration kept for record only; "
+                                      << "runtime visual extrinsic unchanged due to quality gate.\n";
+                        }
+                        {
+                            std::ofstream verify(handeye_calib.out_dir / "validation_report.txt");
+                            if (verify.is_open())
+                            {
+                                verify << "case=400\n";
+                                verify << "camera=TOF_LuminWave_D3C\n";
+                                verify << "accepted_samples=" << handeye_calib.accepted_samples << "\n";
+                                verify << "required_samples=" << kHandEyeRequiredSamples << "\n";
+                                verify << "consistency_translation_rmse_mm=" << calib_metrics.translation_rmse_mm << "\n";
+                                verify << "consistency_rotation_rmse_deg=" << calib_metrics.rotation_rmse_deg << "\n";
+                                verify << "gate_translation_rmse_mm=" << vision_handeye_max_translation_rmse_mm << "\n";
+                                verify << "gate_rotation_rmse_deg=" << vision_handeye_max_rotation_rmse_deg << "\n";
+                                verify << "gate_pass=" << (pass_quality_gate ? 1 : 0) << "\n";
+                                verify << "runtime_applied=" << ((pass_quality_gate || vision_handeye_force_apply) ? 1 : 0) << "\n";
+                            }
+                        }
+                        if (handeye_calib.camera)
+                        {
+                            try { handeye_calib.camera->StopStream(); } catch (...) {}
+                            handeye_calib.camera.reset();
+                        }
+                        std::ostringstream notice;
+                        notice << "case400 标定完成: accepted=" << handeye_calib.accepted_samples
+                               << "/" << kHandEyeRequiredSamples
+                               << ", t_rmse_mm=" << calib_metrics.translation_rmse_mm
+                               << ", r_rmse_deg=" << calib_metrics.rotation_rmse_deg;
+                        publish_hmi_notice(notice.str());
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        continue;
+                    }
+
+                    if (!handeye_calib.manual_capture_pending)
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        continue;
+                    }
+                    handeye_calib.manual_capture_pending = false;
+
+                    if (handeye_calib.total_capture_attempts >= handeye_calib.max_capture_attempts)
+                    {
+                        fail_case400("capture attempts exhausted", -4010);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        continue;
+                    }
+
+                    q_current = ec.Get_Joint_Angle();
+                    if (q_current.size() != 6 || !q_current.allFinite())
+                    {
+                        fail_case400("invalid q feedback before capture", -4008);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        continue;
+                    }
+                    if (!try_compute_tool_pose(q_current, &pose, "case400_manual_capture_pose"))
+                    {
+                        fail_case400("fk failed before capture", -4013);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        continue;
+                    }
+
+                    const int sample_idx = static_cast<int>(handeye_calib.samples.size());
+                    std::string quality_reason;
+                    const bool sample_ok =
+                        capture_handeye_sample(sample_idx, q_current, pose, pose, &quality_reason);
+                    handeye_calib.total_capture_attempts += 1;
+
+                    std::string manifest_error;
+                    const bool manifest_ok = WriteHandEyeManifestCsv(handeye_calib, &manifest_error, 0);
+                    if (!manifest_ok && !manifest_error.empty())
+                    {
+                        std::cout << "[main:case 400] manifest warning: " << manifest_error << "\n";
+                    }
+
+                    std::ostringstream notice;
+                    notice << "case400 " << (sample_ok ? "OK" : "FAIL")
+                           << " accepted=" << handeye_calib.accepted_samples
+                           << "/" << kHandEyeRequiredSamples
+                           << " attempts=" << handeye_calib.total_capture_attempts;
+                    if (!sample_ok && !quality_reason.empty())
+                        notice << " reason=" << CompactHandEyeReasonForHmi(quality_reason);
+                    publish_hmi_notice(notice.str());
+                    {
+                        std::lock_guard<std::mutex> lk(g_ui_st.m);
+                        g_ui_st.last_errno = sample_ok ? 0 : -4014;
+                    }
+                    std::cout << "[main:case 400][manual] sample_idx=" << sample_idx
+                              << " ok=" << (sample_ok ? 1 : 0)
+                              << " accepted=" << handeye_calib.accepted_samples
+                              << "/" << kHandEyeRequiredSamples
+                              << " attempts=" << handeye_calib.total_capture_attempts
+                              << (quality_reason.empty() ? "" : (" reason=" + quality_reason))
+                              << "\n";
+
+                    if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples)
+                    {
+                        handeye_calib.phase = HandEyeCalibrationState::Phase::Finalize;
+                    }
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    continue;
+                }
+
                 const auto now = std::chrono::steady_clock::now();
                 switch (handeye_calib.phase)
                 {
                 case HandEyeCalibrationState::Phase::PlanTarget:
                 {
-                    if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples)
+                    double j5_min_delta = 0.0;
+                    double j5_max_delta = 0.0;
+                    const bool j5_coverage_ok =
+                        IsHandEyeJ5CoverageSatisfied(handeye_calib, &j5_min_delta, &j5_max_delta);
+                    const double j5_limit = std::max(0.0, handeye_calib.joint_delta_limit_rad[4]);
+                    const double j5_tol = HandEyeJ5CoverageToleranceRad();
+                    if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples && j5_coverage_ok)
                     {
-                        const bool hit_accepted_cap =
-                            handeye_calib.require_more_samples_after_quality_fail &&
-                            handeye_calib.accepted_samples >= handeye_calib.max_accepted_samples;
-                        if (!handeye_calib.require_more_samples_after_quality_fail || hit_accepted_cap)
+                        std::cout << "[main:case 400][strict] reached required accepted samples="
+                                  << handeye_calib.accepted_samples
+                                  << " and J5 coverage satisfied"
+                                  << " j5_delta_deg=[" << (j5_min_delta * 180.0 / M_PI)
+                                  << "," << (j5_max_delta * 180.0 / M_PI) << "]"
+                                  << " target_deg=+-" << (j5_limit * 180.0 / M_PI)
+                                  << " tol_deg=" << (j5_tol * 180.0 / M_PI)
+                                  << ", enter finalize\n";
+                        handeye_calib.phase = HandEyeCalibrationState::Phase::Finalize;
+                        break;
+                    }
+                    if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples && !j5_coverage_ok)
+                    {
+                        std::cout << "[main:case 400][strict] accepted samples reached but J5 coverage pending"
+                                  << " accepted=" << handeye_calib.accepted_samples
+                                  << " j5_delta_deg=[" << (j5_min_delta * 180.0 / M_PI)
+                                  << "," << (j5_max_delta * 180.0 / M_PI) << "]"
+                                  << " target_deg=+-" << (j5_limit * 180.0 / M_PI)
+                                  << " tol_deg=" << (j5_tol * 180.0 / M_PI) << "\n";
+                    }
+                    if (handeye_calib.total_capture_attempts >= handeye_calib.max_capture_attempts)
+                    {
+                        if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples && j5_coverage_ok)
                         {
                             handeye_calib.phase = HandEyeCalibrationState::Phase::Finalize;
                             break;
                         }
-                    }
-                    if (handeye_calib.total_capture_attempts >= handeye_calib.max_capture_attempts)
-                    {
-                        if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples)
+                        if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples && !j5_coverage_ok)
                         {
-                            handeye_calib.phase = HandEyeCalibrationState::Phase::Finalize;
+                            std::ostringstream oss;
+                            oss << "capture attempts exhausted before J5 coverage"
+                                << " j5_delta_deg=[" << (j5_min_delta * 180.0 / M_PI)
+                                << "," << (j5_max_delta * 180.0 / M_PI) << "]"
+                                << " target_deg=+-" << (j5_limit * 180.0 / M_PI);
+                            fail_case400(oss.str(), -4010);
                             break;
                         }
                         fail_case400("capture attempts exhausted", -4010);
@@ -10088,131 +10662,324 @@ int main(int argc, char** argv)
                         fail_case400("invalid q feedback before planning", -4008);
                         break;
                     }
-                    // Keep executor hold/start state aligned with real feedback before each
-                    // per-target MoveJ plan to avoid start-step discontinuities.
                     ctx.arm->SyncToFeedbackIdle(q_current, false);
 
-                    const std::size_t target_idx = handeye_calib.next_target_idx % handeye_calib.targets.size();
-                    handeye_calib.active_target_pose = handeye_calib.targets[target_idx];
-                    handeye_calib.next_target_idx += 1;
-
-                    const Eigen::Matrix4d T_target = PoseVecToMatrix(handeye_calib.active_target_pose);
-                    const pinocchio::SE3 target_tcp(T_target.block<3, 3>(0, 0), T_target.block<3, 1>(0, 3));
-                    RobotArm::PlanReport ik_rep;
-                    Eigen::VectorXd q_goal_hw;
-                    const bool ik_ok =
-                        ctx.arm->Debug_SolveIK_TcpSE3(q_current, target_tcp, &q_goal_hw, &ik_rep);
-                    PrintPlanReport("case400_auto_IK", ik_rep);
-                    if (!ik_ok || q_goal_hw.size() != 6 || !q_goal_hw.allFinite())
-                    {
-                        std::cout << "[main:case 400] skip target#" << target_idx << ": IK failed\n";
-                        break;
-                    }
-
-                    std::string joint_window_reason;
-                    if (!CheckHandEyeJointWindow(handeye_calib.q_center_hw,
-                                                 q_goal_hw,
-                                                 handeye_calib.joint_delta_limit_rad,
-                                                 &joint_window_reason))
-                    {
-                        std::cout << "[main:case 400] skip target#" << target_idx
-                                  << ": joint window reject: " << joint_window_reason << "\n";
-                        break;
-                    }
                     const auto per_move_delta_limit_rad = HandEyePerMoveDeltaLimitsRad();
-                    if (!CheckHandEyeJointWindow(q_current,
-                                                 q_goal_hw,
-                                                 per_move_delta_limit_rad,
-                                                 &joint_window_reason))
-                    {
-                        std::cout << "[main:case 400] skip target#" << target_idx
-                                  << ": per-move joint window reject: " << joint_window_reason << "\n";
-                        break;
-                    }
+                    const double min_plan_move_inf_rad = std::clamp(
+                        getenv_double_main("HAND_EYE_MIN_PLAN_MOVE_INF_RAD", 0.01), 0.0005, 0.5);
+                    const int target_reject_streak_skip = std::clamp(
+                        getenv_int_main("HAND_EYE_TARGET_REJECT_STREAK_SKIP", 2), 1, 20);
+                    const double target_reject_penalty = std::clamp(
+                        getenv_double_main("HAND_EYE_TARGET_REJECT_PENALTY", 1000.0), 0.0, 1.0e6);
+                    const std::size_t target_count = handeye_calib.targets.size();
+                    const double j5_req = std::max(0.0, j5_limit - j5_tol);
+                    const double gap_low_cur = std::max(0.0, j5_min_delta + j5_req);
+                    const double gap_high_cur = std::max(0.0, j5_req - j5_max_delta);
+                    const double q5_cur_delta = q_current[4] - handeye_calib.q_center_hw[4];
+                    const double min_synth_move_inf_rad = std::clamp(
+                        getenv_double_main("HAND_EYE_SYNTH_MIN_MOVE_INF_RAD", 0.12), 0.01, 1.0);
 
-                    RobotArm::PlanReport movej_rep;
-                    robot::TimeParameterizationResult movej_tr;
-                    const bool movej_plan_ok =
-                        ctx.arm->SelfTest_MoveJ(q_current, q_goal_hw, nullptr, &movej_rep, &movej_tr);
-                    PrintPlanReport("case400_auto_MoveJ", movej_rep);
-                    const double movej_vratio_cap = std::clamp(
-                        getenv_double_main("HAND_EYE_MOVEJ_MAX_V_RATIO", 0.98), 0.20, 1.00);
-                    const double movej_aratio_cap = std::clamp(
-                        getenv_double_main("HAND_EYE_MOVEJ_MAX_A_RATIO", 0.80), 0.20, 1.00);
-                    const double movej_jratio_cap = std::clamp(
-                        getenv_double_main("HAND_EYE_MOVEJ_MAX_J_RATIO", 0.80), 0.20, 1.00);
-                    std::string movej_reason;
-                    bool enqueue_ok = movej_plan_ok && movej_tr.ok;
-                    if (enqueue_ok)
+                    struct PlanCandidate
                     {
-                        const bool ratio_ok =
-                            std::isfinite(movej_rep.max_v_ratio) &&
-                            std::isfinite(movej_rep.max_a_ratio) &&
-                            std::isfinite(movej_rep.max_j_ratio) &&
-                            movej_rep.max_v_ratio <= movej_vratio_cap + 1e-9 &&
-                            movej_rep.max_a_ratio <= movej_aratio_cap + 1e-9 &&
-                            movej_rep.max_j_ratio <= movej_jratio_cap + 1e-9;
-                        if (!ratio_ok)
+                        int target_idx{-1};
+                        std::size_t seq_rank{0};
+                        bool synthetic_j5{false};
+                        Eigen::VectorXd target_pose;
+                        Eigen::VectorXd q_goal_hw;
+                        double score{0.0};
+                        double j5_delta{0.0};
+                    };
+                    std::vector<PlanCandidate> candidates;
+                    candidates.reserve(target_count + 8);
+
+                    auto push_j5_coverage_candidate = [&](double dq_target_rad,
+                                                          std::size_t seq_rank,
+                                                          const char* tag) {
+                        Eigen::VectorXd q_goal_hw = q_current;
+                        if (q_goal_hw.size() != 6 || !q_goal_hw.allFinite() ||
+                            handeye_calib.q_center_hw.size() != 6 || !handeye_calib.q_center_hw.allFinite())
                         {
-                            enqueue_ok = false;
-                            std::ostringstream oss;
-                            oss << "MoveJ ratio reject v/a/j=("
-                                << movej_rep.max_v_ratio << ","
-                                << movej_rep.max_a_ratio << ","
-                                << movej_rep.max_j_ratio << ") caps=("
-                                << movej_vratio_cap << ","
-                                << movej_aratio_cap << ","
-                                << movej_jratio_cap << ")";
-                            movej_reason = oss.str();
+                            return;
+                        }
+                        q_goal_hw[4] = handeye_calib.q_center_hw[4] + dq_target_rad;
+                        if (!std::isfinite(q_goal_hw[4]))
+                            return;
+                        std::string joint_window_reason;
+                        if (!CheckHandEyeJointWindow(handeye_calib.q_center_hw,
+                                                     q_goal_hw,
+                                                     handeye_calib.joint_delta_limit_rad,
+                                                     &joint_window_reason))
+                        {
+                            return;
+                        }
+                        if (!CheckHandEyeJointWindow(q_current,
+                                                     q_goal_hw,
+                                                     per_move_delta_limit_rad,
+                                                     &joint_window_reason))
+                        {
+                            return;
+                        }
+                        const double move_inf = (q_goal_hw - q_current).cwiseAbs().maxCoeff();
+                        if (move_inf < min_synth_move_inf_rad)
+                            return;
+                        const double dq5 = q_goal_hw[4] - handeye_calib.q_center_hw[4];
+                        const double new_min = std::min(j5_min_delta, dq5);
+                        const double new_max = std::max(j5_max_delta, dq5);
+                        const double gap_low_new = std::max(0.0, new_min + j5_req);
+                        const double gap_high_new = std::max(0.0, j5_req - new_max);
+                        const double improvement =
+                            (gap_low_cur + gap_high_cur) - (gap_low_new + gap_high_new);
+
+                        Eigen::VectorXd target_pose = handeye_calib.pose_center;
+                        (void)try_compute_tool_pose(q_goal_hw, &target_pose, "case400_j5_coverage_target");
+
+                        PlanCandidate cand;
+                        cand.target_idx = -1;
+                        cand.seq_rank = seq_rank;
+                        cand.synthetic_j5 = true;
+                        cand.target_pose = target_pose;
+                        cand.q_goal_hw = q_goal_hw;
+                        cand.j5_delta = dq5;
+                        cand.score = 1.0e7 + (improvement * 10000.0) + (std::abs(dq5) * 10.0) - (move_inf * 10.0);
+                        candidates.push_back(std::move(cand));
+
+                        std::cout << "[main:case 400][strict] add_j5_coverage_candidate"
+                                  << " tag=" << tag
+                                  << " dq5_deg=" << (dq5 * 180.0 / M_PI)
+                                  << " move_inf=" << move_inf
+                                  << "\n";
+                    };
+
+                    if (handeye_calib.accepted_samples >= kHandEyeRequiredSamples && !j5_coverage_ok)
+                    {
+                        const double pos_need = std::max(0.0, j5_req - j5_max_delta);
+                        const double neg_need = std::max(0.0, j5_min_delta + j5_req);
+                        const bool both_missing = (pos_need > 1e-6) && (neg_need > 1e-6);
+                        const bool near_extreme =
+                            std::isfinite(q5_cur_delta) && (std::abs(q5_cur_delta) > (j5_req * 0.75));
+                        if (both_missing && near_extreme)
+                        {
+                            // Bridge through center to prevent oscillating at one extreme.
+                            push_j5_coverage_candidate(0.0, 0, "bridge_center");
+                        }
+                        const bool prefer_neg_first = both_missing && (handeye_calib.j5_synth_last_fail_sign > 0);
+                        if (prefer_neg_first)
+                        {
+                            if (neg_need > 1e-6)
+                            {
+                                push_j5_coverage_candidate(-j5_req, 1, "neg_req");
+                                push_j5_coverage_candidate(-j5_limit, 2, "neg_lim");
+                            }
+                            if (pos_need > 1e-6)
+                            {
+                                push_j5_coverage_candidate(+j5_req, 3, "pos_req");
+                                push_j5_coverage_candidate(+j5_limit, 4, "pos_lim");
+                            }
+                        }
+                        else
+                        {
+                            if (pos_need > 1e-6)
+                            {
+                                push_j5_coverage_candidate(+j5_req, 1, "pos_req");
+                                push_j5_coverage_candidate(+j5_limit, 2, "pos_lim");
+                            }
+                            if (neg_need > 1e-6)
+                            {
+                                push_j5_coverage_candidate(-j5_req, 3, "neg_req");
+                                push_j5_coverage_candidate(-j5_limit, 4, "neg_lim");
+                            }
                         }
                     }
-                    if (enqueue_ok)
+
+                    bool plan_success = false;
+                    std::string last_skip_reason = "none";
+                    for (std::size_t tried = 0; tried < target_count; ++tried)
                     {
-                        enqueue_ok = ctx.arm->Enqueue_Preplanned_TimeResult(movej_tr, "case400_auto_MoveJ");
-                        if (!enqueue_ok)
-                            movej_reason = "enqueue_preplanned_movej_failed";
-                    }
-                    if (!enqueue_ok)
-                    {
-                        std::cout << "[main:case 400] skip target#" << target_idx
-                                  << ": preplanned MoveJ enqueue failed"
-                                  << (movej_reason.empty() ? "" : (" reason=" + movej_reason))
-                                  << "\n";
-                        break;
+                        const std::size_t target_idx = handeye_calib.next_target_idx % target_count;
+                        handeye_calib.next_target_idx += 1;
+                        const Eigen::VectorXd target_pose = handeye_calib.targets[target_idx];
+                        if (target_pose.size() != 6 || !target_pose.allFinite())
+                        {
+                            last_skip_reason = "target_pose_invalid";
+                            continue;
+                        }
+                        const int reject_streak =
+                            (target_idx < handeye_calib.target_reject_streak.size())
+                                ? handeye_calib.target_reject_streak[target_idx]
+                                : 0;
+                        if (reject_streak >= target_reject_streak_skip)
+                        {
+                            std::ostringstream oss;
+                            oss << "target#" << target_idx << " reject_streak=" << reject_streak
+                                << " >= " << target_reject_streak_skip;
+                            last_skip_reason = oss.str();
+                            continue;
+                        }
+
+                        const Eigen::Matrix4d T_target = PoseVecToMatrix(target_pose);
+                        const pinocchio::SE3 target_tcp(T_target.block<3, 3>(0, 0), T_target.block<3, 1>(0, 3));
+                        RobotArm::PlanReport ik_rep;
+                        Eigen::VectorXd q_goal_hw;
+                        const bool ik_ok =
+                            ctx.arm->Debug_SolveIK_TcpSE3(q_current, target_tcp, &q_goal_hw, &ik_rep);
+                        PrintPlanReport("case400_auto_IK", ik_rep);
+                        if (!ik_ok || q_goal_hw.size() != 6 || !q_goal_hw.allFinite())
+                        {
+                            last_skip_reason = "IK failed";
+                            continue;
+                        }
+
+                        std::string joint_window_reason;
+                        if (!CheckHandEyeJointWindow(handeye_calib.q_center_hw,
+                                                     q_goal_hw,
+                                                     handeye_calib.joint_delta_limit_rad,
+                                                     &joint_window_reason))
+                        {
+                            last_skip_reason = "joint window reject: " + joint_window_reason;
+                            continue;
+                        }
+                        if (!CheckHandEyeJointWindow(q_current,
+                                                     q_goal_hw,
+                                                     per_move_delta_limit_rad,
+                                                     &joint_window_reason))
+                        {
+                            last_skip_reason = "per-move reject: " + joint_window_reason;
+                            continue;
+                        }
+                        const double dq5 = q_goal_hw[4] - handeye_calib.q_center_hw[4];
+                        const double new_min = std::min(j5_min_delta, dq5);
+                        const double new_max = std::max(j5_max_delta, dq5);
+                        const double gap_low_new = std::max(0.0, new_min + j5_req);
+                        const double gap_high_new = std::max(0.0, j5_req - new_max);
+                        const double improvement =
+                            (gap_low_cur + gap_high_cur) - (gap_low_new + gap_high_new);
+                        const double move_inf = (q_goal_hw - q_current).cwiseAbs().maxCoeff();
+                        if (move_inf < min_plan_move_inf_rad)
+                        {
+                            std::ostringstream oss;
+                            oss << "move too small: inf=" << move_inf
+                                << " < min=" << min_plan_move_inf_rad;
+                            last_skip_reason = oss.str();
+                            continue;
+                        }
+                        const double score =
+                            (improvement * 10000.0) + (std::abs(dq5) * 5.0) - (move_inf * 10.0) -
+                            (static_cast<double>(reject_streak) * target_reject_penalty) -
+                            (static_cast<double>(tried) * 1e-3);
+
+                        PlanCandidate cand;
+                        cand.target_idx = static_cast<int>(target_idx);
+                        cand.seq_rank = tried;
+                        cand.target_pose = target_pose;
+                        cand.q_goal_hw = q_goal_hw;
+                        cand.score = score;
+                        cand.j5_delta = dq5;
+                        candidates.push_back(std::move(cand));
                     }
 
-                    handeye_calib.active_target_q_goal_hw = q_goal_hw;
-                    handeye_calib.active_start_q_hw = q_current;
-                    handeye_calib.active_plan_delta_inf =
-                        (q_goal_hw - q_current).cwiseAbs().maxCoeff();
-                    handeye_calib.capture_retry_same_pose = 0;
-                    handeye_calib.settle_ok_consec = 0;
-                    const double planned_total_s = movej_tr.report.total_time_s;
-                    const auto timeout_move = estimate_timeout_from_joint_delta(q_current, q_goal_hw) +
-                                              std::chrono::milliseconds(1200);
-                    handeye_calib.phase_deadline = now + timeout_move;
-                    handeye_calib.phase = HandEyeCalibrationState::Phase::WaitMotionSettle;
-                    std::cout << "[main:case 400] move target#" << target_idx
-                              << " accepted=" << handeye_calib.accepted_samples
-                              << " attempts=" << handeye_calib.total_capture_attempts
-                              << " q_goal_hw=" << q_goal_hw.transpose()
-                              << " segmented=0"
-                              << " plan_total_s=" << planned_total_s << "\n";
+                    if (!candidates.empty())
+                    {
+                        std::sort(candidates.begin(), candidates.end(),
+                                  [](const PlanCandidate& a, const PlanCandidate& b) {
+                                      if (std::abs(a.score - b.score) > 1e-9)
+                                          return a.score > b.score;
+                                      return a.seq_rank < b.seq_rank;
+                                  });
+                    }
+
+                    for (const auto& cand : candidates)
+                    {
+                        RobotArm::PlanReport movej_rep;
+                        robot::TimeParameterizationResult movej_tr;
+                        const bool movej_plan_ok =
+                            ctx.arm->SelfTest_MoveJ(q_current, cand.q_goal_hw, nullptr, &movej_rep, &movej_tr);
+                        PrintPlanReport("case400_auto_MoveJ", movej_rep);
+                        const double movej_vratio_cap = std::clamp(
+                            getenv_double_main("HAND_EYE_MOVEJ_MAX_V_RATIO", 0.98), 0.20, 1.00);
+                        const double movej_aratio_cap = std::clamp(
+                            getenv_double_main("HAND_EYE_MOVEJ_MAX_A_RATIO", 0.80), 0.20, 1.00);
+                        const double movej_jratio_cap = std::clamp(
+                            getenv_double_main("HAND_EYE_MOVEJ_MAX_J_RATIO", 0.80), 0.20, 1.00);
+                        std::string movej_reason;
+                        bool enqueue_ok = movej_plan_ok && movej_tr.ok;
+                        if (enqueue_ok)
+                        {
+                            const bool ratio_ok =
+                                std::isfinite(movej_rep.max_v_ratio) &&
+                                std::isfinite(movej_rep.max_a_ratio) &&
+                                std::isfinite(movej_rep.max_j_ratio) &&
+                                movej_rep.max_v_ratio <= movej_vratio_cap + 1e-9 &&
+                                movej_rep.max_a_ratio <= movej_aratio_cap + 1e-9 &&
+                                movej_rep.max_j_ratio <= movej_jratio_cap + 1e-9;
+                            if (!ratio_ok)
+                            {
+                                enqueue_ok = false;
+                                std::ostringstream oss;
+                                oss << "MoveJ ratio reject v/a/j=("
+                                    << movej_rep.max_v_ratio << ","
+                                    << movej_rep.max_a_ratio << ","
+                                    << movej_rep.max_j_ratio << ") caps=("
+                                    << movej_vratio_cap << ","
+                                    << movej_aratio_cap << ","
+                                    << movej_jratio_cap << ")";
+                                movej_reason = oss.str();
+                            }
+                        }
+                        if (enqueue_ok)
+                        {
+                            enqueue_ok = ctx.arm->Enqueue_Preplanned_TimeResult(movej_tr, "case400_auto_MoveJ");
+                            if (!enqueue_ok)
+                                movej_reason = "enqueue_preplanned_movej_failed";
+                        }
+                        if (!enqueue_ok)
+                        {
+                            last_skip_reason = movej_reason.empty() ? "preplanned MoveJ enqueue failed" : movej_reason;
+                            continue;
+                        }
+
+                        handeye_calib.active_target_pose = cand.target_pose;
+                        handeye_calib.active_target_q_goal_hw = cand.q_goal_hw;
+                        handeye_calib.active_start_q_hw = q_current;
+                        handeye_calib.active_target_idx = static_cast<int>(cand.target_idx);
+                        handeye_calib.active_plan_delta_inf =
+                            (cand.q_goal_hw - q_current).cwiseAbs().maxCoeff();
+                        handeye_calib.capture_retry_same_pose = 0;
+                        handeye_calib.settle_ok_consec = 0;
+                        const double planned_total_s = movej_tr.report.total_time_s;
+                        const auto timeout_move = estimate_timeout_from_joint_delta(q_current, cand.q_goal_hw) +
+                                                  std::chrono::milliseconds(1200);
+                        handeye_calib.phase_deadline = now + timeout_move;
+                        handeye_calib.phase = HandEyeCalibrationState::Phase::WaitMotionSettle;
+                        std::cout << "[main:case 400] move target#" << cand.target_idx
+                                  << " accepted=" << handeye_calib.accepted_samples
+                                  << " attempts=" << handeye_calib.total_capture_attempts
+                                  << " q_goal_hw=" << cand.q_goal_hw.transpose()
+                                  << " q5_delta_deg=" << (cand.j5_delta * 180.0 / M_PI)
+                                  << " plan_total_s=" << planned_total_s << "\n";
+                        plan_success = true;
+                        break;
+                    }
+                    if (!plan_success)
+                    {
+                        fail_case400("no feasible relative targets in current pose: " + last_skip_reason, -4011);
+                    }
                     break;
                 }
                 case HandEyeCalibrationState::Phase::WaitMotionSettle:
                 {
+                    q_current = ec.Get_Joint_Angle();
+                    if (q_current.size() != 6 || !q_current.allFinite())
+                    {
+                        handeye_calib.settle_ok_consec = 0;
+                        break;
+                    }
                     if (now > handeye_calib.phase_deadline)
                     {
                         ctx.arm->Stop_Motion();
                         const double goal_err_inf =
-                            (q_current.size() == 6 && q_current.allFinite())
-                                ? (q_current - handeye_calib.active_target_q_goal_hw).cwiseAbs().maxCoeff()
-                                : std::numeric_limits<double>::infinity();
+                            (q_current - handeye_calib.active_target_q_goal_hw).cwiseAbs().maxCoeff();
                         const double moved_inf =
-                            (q_current.size() == 6 && q_current.allFinite())
-                                ? (q_current - handeye_calib.active_start_q_hw).cwiseAbs().maxCoeff()
-                                : std::numeric_limits<double>::infinity();
+                            (q_current - handeye_calib.active_start_q_hw).cwiseAbs().maxCoeff();
                         std::cout << "[main:case 400] motion settle timeout, skip current target"
                                   << " goal_err_inf=" << goal_err_inf
                                   << " moved_inf=" << moved_inf
@@ -10226,10 +10993,6 @@ int main(int argc, char** argv)
                         handeye_calib.settle_ok_consec = 0;
                         break;
                     }
-
-                    q_current = ec.Get_Joint_Angle();
-                    if (q_current.size() != 6 || !q_current.allFinite())
-                        break;
 
                     const double settle_goal_tol_rad = std::clamp(
                         getenv_double_main("HAND_EYE_SETTLE_GOAL_TOL_RAD", 0.01), 0.001, 0.05);
@@ -10267,8 +11030,12 @@ int main(int argc, char** argv)
                         handeye_calib.settle_ok_consec = 0;
                     if (handeye_calib.settle_ok_consec >= 3)
                     {
+                        handeye_calib.capture_invalid_q_consec = 0;
                         handeye_calib.phase = HandEyeCalibrationState::Phase::CaptureSample;
-                        handeye_calib.phase_deadline = now + std::chrono::seconds(10);
+                        handeye_calib.phase_deadline =
+                            now + std::chrono::seconds(kHandEyeCaptureDelaySec);
+                        std::cout << "[main:case 400][strict] settle_ok hold_before_capture_s="
+                                  << kHandEyeCaptureDelaySec << "\n";
                     }
                     break;
                 }
@@ -10284,9 +11051,25 @@ int main(int argc, char** argv)
                     q_current = ec.Get_Joint_Angle();
                     if (q_current.size() != 6 || !q_current.allFinite())
                     {
+                        const int max_invalid_q_retry = std::clamp(
+                            getenv_int_main("HAND_EYE_CAPTURE_INVALID_Q_RETRY", 40), 1, 500);
+                        handeye_calib.capture_invalid_q_consec += 1;
+                        if (handeye_calib.capture_invalid_q_consec <= max_invalid_q_retry)
+                        {
+                            if (handeye_calib.capture_invalid_q_consec == 1 ||
+                                (handeye_calib.capture_invalid_q_consec % 10) == 0)
+                            {
+                                std::cout << "[main:case 400] invalid q feedback before capture, retry"
+                                          << " count=" << handeye_calib.capture_invalid_q_consec
+                                          << "/" << max_invalid_q_retry << "\n";
+                            }
+                            handeye_calib.phase_deadline = now + std::chrono::milliseconds(100);
+                            break;
+                        }
                         fail_case400("invalid q feedback before capture", -4008);
                         break;
                     }
+                    handeye_calib.capture_invalid_q_consec = 0;
                     if (!try_compute_tool_pose(q_current, &pose, "case400_capture_pose"))
                     {
                         fail_case400("fk failed before capture", -4013);
@@ -10301,6 +11084,15 @@ int main(int argc, char** argv)
                                                handeye_calib.active_target_pose,
                                                &quality_reason);
                     handeye_calib.total_capture_attempts += 1;
+                    if (handeye_calib.active_target_idx >= 0 &&
+                        static_cast<std::size_t>(handeye_calib.active_target_idx) < handeye_calib.target_reject_streak.size())
+                    {
+                        int& streak = handeye_calib.target_reject_streak[static_cast<std::size_t>(handeye_calib.active_target_idx)];
+                        if (sample_ok)
+                            streak = 0;
+                        else
+                            streak = std::min(streak + 1, 1000);
+                    }
                     std::string manifest_error;
                     const bool manifest_ok = WriteHandEyeManifestCsv(handeye_calib, &manifest_error, 0);
                     if (!manifest_ok && !manifest_error.empty())
@@ -10316,6 +11108,7 @@ int main(int argc, char** argv)
 
                     if (sample_ok)
                     {
+                        handeye_calib.j5_synth_last_fail_sign = 0;
                         handeye_calib.capture_retry_same_pose = 0;
                         handeye_calib.phase = HandEyeCalibrationState::Phase::PlanTarget;
                     }
@@ -10330,6 +11123,19 @@ int main(int argc, char** argv)
                     else
                     {
                         handeye_calib.capture_retry_same_pose = 0;
+                        if (handeye_calib.active_target_idx < 0 &&
+                            q_current.size() == 6 && handeye_calib.q_center_hw.size() == 6 &&
+                            q_current.allFinite() && handeye_calib.q_center_hw.allFinite())
+                        {
+                            const double dq5 = q_current[4] - handeye_calib.q_center_hw[4];
+                            if (std::isfinite(dq5) && std::abs(dq5) > (10.0 * M_PI / 180.0))
+                            {
+                                handeye_calib.j5_synth_last_fail_sign = (dq5 > 0.0) ? 1 : -1;
+                                std::cout << "[main:case 400][strict] synthetic_j5_fail_sign="
+                                          << handeye_calib.j5_synth_last_fail_sign
+                                          << " dq5_deg=" << (dq5 * 180.0 / M_PI) << "\n";
+                            }
+                        }
                         if (!quality_reason.empty() && !ShouldRetryHandEyeSamePose(quality_reason))
                         {
                             std::cout << "[main:case 400] skip recapture same pose reason="
@@ -10346,30 +11152,10 @@ int main(int argc, char** argv)
                     const bool ok = FinalizeHandEyeCalibration(handeye_calib, &tool_to_camera_pose, &calib_error);
                     if (!ok)
                     {
-                        const bool quality_gate_fail =
-                            calib_error.rfind("quality_gate:", 0) == 0;
-                        if (quality_gate_fail &&
-                            handeye_calib.total_capture_attempts < handeye_calib.max_capture_attempts &&
-                            handeye_calib.accepted_samples < handeye_calib.max_accepted_samples)
-                        {
-                            handeye_calib.require_more_samples_after_quality_fail = true;
-                            handeye_calib.finalize_quality_retry_count += 1;
-                            handeye_calib.phase = HandEyeCalibrationState::Phase::PlanTarget;
-                            handeye_calib.phase_deadline = now + std::chrono::milliseconds(100);
-                            std::cout << "[main:case 400] finalize quality gate not met, continue sampling"
-                                      << " retry=" << handeye_calib.finalize_quality_retry_count
-                                      << " accepted=" << handeye_calib.accepted_samples
-                                      << "/" << handeye_calib.max_accepted_samples
-                                      << " attempts=" << handeye_calib.total_capture_attempts
-                                      << "/" << handeye_calib.max_capture_attempts
-                                      << " detail=" << calib_error << "\n";
-                            break;
-                        }
                         fail_case400("finalize failed: " + calib_error, -4012);
                         break;
                     }
 
-                    handeye_calib.require_more_samples_after_quality_fail = false;
                     handeye_calib.tool_to_camera_pose_xyzrpy = tool_to_camera_pose;
                     handeye_calib.finalized = true;
                     handeye_calib.phase = HandEyeCalibrationState::Phase::Done;
@@ -10421,6 +11207,22 @@ int main(int argc, char** argv)
                     {
                         std::cout << "[main:case 400] calibration kept for record only; "
                                   << "runtime visual extrinsic unchanged due to quality gate.\n";
+                    }
+                    {
+                        std::ofstream verify(handeye_calib.out_dir / "validation_report.txt");
+                        if (verify.is_open())
+                        {
+                            verify << "case=400\n";
+                            verify << "camera=TOF_LuminWave_D3C\n";
+                            verify << "accepted_samples=" << handeye_calib.accepted_samples << "\n";
+                            verify << "required_samples=" << kHandEyeRequiredSamples << "\n";
+                            verify << "consistency_translation_rmse_mm=" << calib_metrics.translation_rmse_mm << "\n";
+                            verify << "consistency_rotation_rmse_deg=" << calib_metrics.rotation_rmse_deg << "\n";
+                            verify << "gate_translation_rmse_mm=" << vision_handeye_max_translation_rmse_mm << "\n";
+                            verify << "gate_rotation_rmse_deg=" << vision_handeye_max_rotation_rmse_deg << "\n";
+                            verify << "gate_pass=" << (pass_quality_gate ? 1 : 0) << "\n";
+                            verify << "runtime_applied=" << ((pass_quality_gate || vision_handeye_force_apply) ? 1 : 0) << "\n";
+                        }
                     }
                     if (handeye_calib.camera)
                     {
@@ -10591,7 +11393,7 @@ int main(int argc, char** argv)
                         (void)plc_worker.WriteRegisterAsync(1510, completed_mode + 1); // 通知PLC当前运动完成
                         int next_case = -1;
                         if (completed_mode == 10010)
-                            next_case = 10020;
+                            next_case = 0;
                         else if (completed_mode == 10020)
                             next_case = 10030;
                         else if (completed_mode == 10030)

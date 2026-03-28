@@ -1,12 +1,6 @@
 #include "debug.hpp"
 #include "luminwave_d3c_rgbd.hpp"
 
-#include <array>
-#include <algorithm>
-#include <cstdlib>
-#include <cstring>
-#include <iostream>
-
 cv::Rect LuminWaveD3CRGBD::ClampRect(const cv::Rect& r, int w, int h)
 {
     int x = std::max(0, r.x);
@@ -19,20 +13,6 @@ cv::Rect LuminWaveD3CRGBD::ClampRect(const cv::Rect& r, int w, int h)
 
 LuminWaveD3CRGBD::LuminWaveD3CRGBD()
 {
-    if (const char* order_env = std::getenv("LW_RGB_FRAME_ORDER"); order_env && order_env[0] != '\0')
-    {
-        std::string order(order_env);
-        std::transform(order.begin(), order.end(), order.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        if (order == "BGR")
-            frame_order_is_rgb_ = false;
-        else
-            frame_order_is_rgb_ = true;
-    }
-    std::cout << "[LuminWave] frame_order="
-              << (frame_order_is_rgb_ ? "RGB (default)" : "BGR (converted to RGB)")
-              << " env=LW_RGB_FRAME_ORDER" << std::endl;
-
     LWReturnCode ret_code = LWInitializeResources();
     if (ret_code != LW_RETURN_OK)
     {
@@ -40,46 +20,12 @@ LuminWaveD3CRGBD::LuminWaveD3CRGBD()
         return;
     }
 
-    std::array<LWDeviceHandle, 16> handles{};
     int32_t filledCount = 0;
-    ret_code = LWFindDevices(handles.data(), static_cast<int32_t>(handles.size()), &filledCount);
+    ret_code = LWFindDevices(&handle_list, 1, &filledCount);
     if (ret_code != LW_RETURN_OK || filledCount < 1)
     {
         OutPut_Error_Log((std::ostringstream() << "LWFindDevices: " << LWGetReturnCodeDescriptor(ret_code) << " filled=" << filledCount).str());
         return;
-    }
-
-    const char* camera_ip_env = std::getenv("LW_CAMERA_IP");
-    const std::string desired_camera_ip =
-        (camera_ip_env && camera_ip_env[0] != '\0') ? std::string(camera_ip_env) : std::string("192.168.1.200");
-    int selected_index = 0;
-    bool selected_by_ip = false;
-    if (!desired_camera_ip.empty())
-    {
-        for (int i = 0; i < std::min<int32_t>(filledCount, static_cast<int32_t>(handles.size())); ++i)
-        {
-            LWDeviceHandle h = handles[static_cast<std::size_t>(i)];
-            if (LWOpenDevice(h) != LW_RETURN_OK)
-                continue;
-            LWNetworkInfo net{};
-            const LWReturnCode net_rc = LWGetNetworkInfo(h, &net);
-            const bool ip_match = (net_rc == LW_RETURN_OK) && (desired_camera_ip == std::string(net.ip));
-            LWCloseDevice(h);
-            if (ip_match)
-            {
-                selected_index = i;
-                selected_by_ip = true;
-                break;
-            }
-        }
-    }
-
-    handle_list = handles[static_cast<std::size_t>(selected_index)];
-    if (!selected_by_ip && !desired_camera_ip.empty())
-    {
-        OutPut_Error_Log((std::ostringstream()
-                          << "LWFindDevices: target camera ip " << desired_camera_ip
-                          << " not found in discovered list, fallback to index=0").str());
     }
 
     ret_code = LWOpenDevice(handle_list);
@@ -137,14 +83,6 @@ LuminWaveD3CRGBD::LuminWaveD3CRGBD()
     }
     rgb_intr_raw_ = rgbp;
     have_rgb_intr_ = true;
-    std::cout << "[LuminWave] intr_raw fx=" << rgb_intr_raw_.fx
-              << " fy=" << rgb_intr_raw_.fy
-              << " cx=" << rgb_intr_raw_.cx
-              << " cy=" << rgb_intr_raw_.cy
-              << " dist(k1,k2,p1,p2,k3)=("
-              << rgb_intr_raw_.k1 << "," << rgb_intr_raw_.k2 << ","
-              << rgb_intr_raw_.p1 << "," << rgb_intr_raw_.p2 << ","
-              << rgb_intr_raw_.k3 << ")" << std::endl;
 
     ret_code = LWStartStream(handle_list);
     if (ret_code != LW_RETURN_OK)
@@ -211,20 +149,11 @@ void LuminWaveD3CRGBD::EnsureMaps(int width, int height)
     maps_ready_ = true;
 
     out_intr_.fx = fx; out_intr_.fy = fy; out_intr_.cx = cx; out_intr_.cy = cy;
-    // Get_Image outputs undistorted RGB; expose distortion as zero in output intrinsics.
-    // This avoids double-compensating distortion in downstream solvePnP/Charuco calls.
+    // Output images are remapped to undistorted space. Keep output distortion = 0
+    // so downstream PnP/Charuco won't compensate distortion twice.
     out_intr_.k1 = 0.0; out_intr_.k2 = 0.0; out_intr_.p1 = 0.0; out_intr_.p2 = 0.0; out_intr_.k3 = 0.0;
     out_intr_.width = width; out_intr_.height = height;
     out_intr_.valid = true;
-    std::cout << "[LuminWave] intr_out fx=" << out_intr_.fx
-              << " fy=" << out_intr_.fy
-              << " cx=" << out_intr_.cx
-              << " cy=" << out_intr_.cy
-              << " dist(k1,k2,p1,p2,k3)=("
-              << out_intr_.k1 << "," << out_intr_.k2 << ","
-              << out_intr_.p1 << "," << out_intr_.p2 << ","
-              << out_intr_.k3 << ")"
-              << " frame=" << width << "x" << height << std::endl;
 }
 
 void LuminWaveD3CRGBD::Get_Image(cv::Mat &rgb_image_out, cv::Mat &depth_image_out)
@@ -258,16 +187,6 @@ void LuminWaveD3CRGBD::Get_Image(cv::Mat &rgb_image_out, cv::Mat &depth_image_ou
     }
 
     cv::Mat rgb_raw(rgb.height, rgb.width, CV_8UC3, (LWRGB888Pixel*)rgb.pFrameData);
-    cv::Mat rgb_src;
-    if (frame_order_is_rgb_)
-    {
-        rgb_src = rgb_raw;
-    }
-    else
-    {
-        // Normalize to internal RGB convention used by main/handeye pipeline.
-        cv::cvtColor(rgb_raw, rgb_src, cv::COLOR_BGR2RGB);
-    }
     cv::Mat depth_raw(depth.height, depth.width, CV_16UC1, (unsigned short*)depth.pFrameData);
 
     EnsureMaps(rgb_raw.cols, rgb_raw.rows);
@@ -276,12 +195,12 @@ void LuminWaveD3CRGBD::Get_Image(cv::Mat &rgb_image_out, cv::Mat &depth_image_ou
     if (maps_ready_)
     {
         // RGB用线性插值；深度必须最近邻（避免插值引入系统偏差）
-        cv::remap(rgb_src,   rgb_ud,   map1_, map2_, cv::INTER_LINEAR);
+        cv::remap(rgb_raw,   rgb_ud,   map1_, map2_, cv::INTER_LINEAR);
         cv::remap(depth_raw, depth_ud, map1_, map2_, cv::INTER_NEAREST);
     }
     else
     {
-        rgb_ud = rgb_src;
+        rgb_ud = rgb_raw;
         depth_ud = depth_raw;
     }
 

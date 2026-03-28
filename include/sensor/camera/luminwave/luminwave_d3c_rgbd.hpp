@@ -33,7 +33,6 @@ public:
 
     void StopStream();
     void StartStream();
-    bool IsReady() const { return opened_ && streaming_; }
 
     // 保留原接口（兼容旧代码）
     void ShowStream();
@@ -56,10 +55,6 @@ private:
 
     // 你原程序固定裁剪ROI：如需改为可配置，就改这里
     cv::Rect crop_roi_{208, 8, 1184, 1184};
-
-    // SDK输出像素通道顺序是否为RGB（默认true）。
-    // 若设备实际输出是BGR，可设环境变量 LW_RGB_FRAME_ORDER=BGR。
-    bool frame_order_is_rgb_ = true;
 
     Intrinsics out_intr_;
 };
